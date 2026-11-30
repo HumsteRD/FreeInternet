@@ -21,7 +21,12 @@ func DefaultTargets() []Target {
 
 		{Name: "Discord: сайт", Group: "discord", Kind: KindPage, Host: "discord.com", Weight: 2},
 		{Name: "Discord: gateway", Group: "discord", Kind: KindTLS, Host: "gateway.discord.gg", Weight: 3},
-		{Name: "Discord: CDN", Group: "discord", Kind: KindTLS, Host: "cdn.discordapp.com", Weight: 2},
+		// Картинки, вложения и аватары Discord. Рукопожатие проходит и тогда, когда передача
+		// замирает на 16–20 КБ, поэтому проверяется отправка 64 КБ, как у видеосервера YouTube.
+		// Внешние картинки (превью ссылок) весят 1: их сбой учитывается в подборе, но сам его не запускает.
+		{Name: "Discord: CDN", Group: "discord", Kind: KindUpload, Host: "cdn.discordapp.com", Weight: 2},
+		{Name: "Discord: картинки", Group: "discord", Kind: KindUpload, Host: "media.discordapp.net", Weight: 2},
+		{Name: "Discord: внешние картинки", Group: "discord", Kind: KindUpload, Host: "images-ext-1.discordapp.net", Weight: 1},
 		{Name: "Discord: обновления", Group: "discord", Kind: KindTLS, Host: "updates.discord.com", Weight: 1},
 		// Отсюда приложение Discord скачивает обновления; если сервер недоступен,
 		// оно висит на «Checking for updates…».
