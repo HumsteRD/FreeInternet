@@ -66,7 +66,7 @@ func proxyEnv(env []string, proxy string) []string {
 
 // proxyArgs — ключи командной строки для программы на Chromium.
 func proxyArgs(proxy string) []string {
-	return []string{"--proxy-server=http://" + proxy, "--proxy-bypass-list=<-loopback>"}
+	return []string{"--proxy-server=http://" + proxy}
 }
 
 // currentExe — где программа лежит сейчас. Discord, Slack и другие программы с установщиком
@@ -201,7 +201,14 @@ func (t *tray) handleProgramRun(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"running": true})
 			return
 		}
-		closeCopies(pids)
+		if err := closeCopies(exe, pids); err != nil {
+			fail("Не удалось закрыть программу: " + err.Error())
+			return
+		}
+		if len(runningCopies(exe)) > 0 {
+			fail("Программа всё ещё запущена. Закройте её и попробуйте снова.")
+			return
+		}
 	}
 	chromium, err := runViaProxy(exe, st.Programs.Proxy)
 	if err != nil {

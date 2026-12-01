@@ -103,9 +103,7 @@ func (d *Daemon) telegramStatusLocked(vpn string) TelegramStatus {
 		st.WorkerUpdate = d.workerVer > 0 && d.workerVer < tgproxy.WorkerVersionCurrent
 		if len(d.cfg.ViaWorker) > 0 || d.cfg.YouTubeViaWorker {
 			st.WorkerKeyOK = d.workerKeyOK
-			if d.cfg.ViaWorkerBrowsers && d.web != nil && d.web.Listening() && vpn == "" {
-				st.SitesPAC = "http://" + miniAppsAddr(d.cfg.Telegram.Port) + tgproxy.SitesPACPath
-			}
+			st.SitesPAC = d.sitesPACLocked(vpn)
 		}
 	}
 	if secret, err := hex.DecodeString(d.cfg.Telegram.Secret); err == nil && len(secret) == 16 {
@@ -118,6 +116,14 @@ func (d *Daemon) telegramStatusLocked(vpn string) TelegramStatus {
 		}
 	}
 	return st
+}
+
+func (d *Daemon) sitesPACLocked(vpn string) string {
+	if vpn != "" || !d.cfg.ViaWorkerBrowsers || !d.cfg.Telegram.Enabled || d.cfg.Telegram.Worker == "" ||
+		(len(d.cfg.ViaWorker) == 0 && !d.cfg.YouTubeViaWorker) || d.web == nil || !d.web.Listening() {
+		return ""
+	}
+	return "http://" + miniAppsAddr(d.cfg.Telegram.Port) + tgproxy.SitesPACPath
 }
 
 // SetTelegram включает или выключает прокси для Telegram.
@@ -304,6 +310,9 @@ func (d *Daemon) stopTelegram() {
 	cancel, done, webDone, appsDone := d.tgStop, d.tgDone, d.webDone, d.appsDone
 	if d.tg != nil {
 		d.usage = d.tg.Usage() // следующий запуск прокси продолжит счёт
+	}
+	if d.appsStop != nil {
+		d.appsStop()
 	}
 	d.tg, d.tgCtx, d.tgStop, d.tgDone, d.web, d.webDone = nil, nil, nil, nil, nil, nil
 	d.apps, d.appsStop, d.appsDone = nil, nil, nil

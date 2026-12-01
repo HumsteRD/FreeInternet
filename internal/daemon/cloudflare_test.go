@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -117,22 +118,20 @@ func cloudDaemon(t *testing.T, c *cloud) *Daemon {
 func freePort(t *testing.T) int {
 	t.Helper()
 	for range 50 {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		port := l.Addr().(*net.TCPAddr).Port
-		l.Close()
-		free := true
-		for _, p := range []int{port + 1, port + 2} {
-			n, err := net.Listen("tcp", telegramAddr(p))
+		// Avoid the default ephemeral port range used by simultaneous client connections.
+		port := 20000 + rand.IntN(9998)
+		var listeners []net.Listener
+		for p := port; p < port+3; p++ {
+			l, err := net.Listen("tcp", telegramAddr(p))
 			if err != nil {
-				free = false
 				break
 			}
-			n.Close()
+			listeners = append(listeners, l)
 		}
-		if free {
+		for _, l := range listeners {
+			l.Close()
+		}
+		if len(listeners) == 3 {
 			return port
 		}
 	}

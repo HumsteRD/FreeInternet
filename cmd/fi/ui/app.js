@@ -275,7 +275,7 @@ const SERVICE_META = {
   youtube: { icon: 'play', sub: 'Сайт и видео', hint: 'Видео, превью' },
   discord: { icon: 'headset', sub: 'Сайт, вход и файлы', hint: 'Вход, сообщения' },
   telegram: { icon: 'bubble', sub: 'Сайт и веб-клиент', hint: 'Сообщения, медиа' },
-  calls: { icon: 'phone', sub: 'Звонки в браузере и мессенджерах', hint: 'Голос, видеосвязь' },
+  calls: { icon: 'phone', sub: 'Браузер и мессенджеры', hint: 'Голос, видеосвязь' },
   sites: { icon: 'globe', sub: '', hint: 'Любой адрес' },
 };
 
@@ -312,9 +312,13 @@ function badge(kind, label) {
   return `<span class="badge ${kind === 'fixed' ? 'ok' : kind}">${lead}<span>${esc(label)}</span></span>`;
 }
 
-function progress(done, total) {
-  const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-  return `<div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${done}"><span style="width: ${pct}%"></span></div>`;
+function progress(task) {
+  const { kind, total, done } = task;
+  const known = total > 0;
+  const value = known ? Math.max(0, Math.min(done ?? 0, total)) : 0;
+  const pct = known ? (value / total) * 100 : 28;
+  const range = known ? `aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${value}"` : '';
+  return `<div class="progress${known ? '' : ' indeterminate'}" data-progress="${esc(kind)}" role="progressbar" aria-label="Ход операции" ${range}><span style="width: ${pct}%"></span></div>`;
 }
 
 const subHeader = (title) =>
@@ -389,38 +393,49 @@ function heroView(st) {
   let title;
   let sub;
   let taskRow = '';
+  let mode = 'off';
   if (task?.kind === 'select') {
+    mode = 'busy';
     title = task.quick ? 'Быстрый подбор стратегии' : 'Подбираем стратегию';
     sub = task.done > 0 ? `${selectStep(task)} · <span class="mono">${esc(strategyLabel(task.current))}</span>` : 'Проверяем сеть без обхода';
-    taskRow = `<div class="hero-task">${progress(task.done, task.total)}<button class="btn ghost sm" data-action="cancel">Отменить</button></div>`;
+    taskRow = `<div class="hero-task">${progress(task)}<button class="btn ghost sm" data-action="cancel">Отменить</button></div>`;
   } else if (task?.kind === 'app') {
+    mode = 'busy';
     title = 'Обновляем FI';
     sub = esc(task.current || '');
-    taskRow = `<div class="hero-task">${progress(task.done, task.total)}</div>`;
+    taskRow = `<div class="hero-task">${progress(task)}</div>`;
   } else if (task?.kind === 'base') {
+    mode = 'busy';
     title = 'Обновляем набор стратегий';
     sub = esc(task.current || '');
-    taskRow = `<div class="hero-task">${progress(task.done, task.total)}</div>`;
+    taskRow = `<div class="hero-task">${progress(task)}</div>`;
   } else if (!st.enabled && st.paused_until) {
+    mode = 'warn';
     title = 'Обход на паузе';
     sub = `Включится сам в ${esc(clockText(st.paused_until))}`;
   } else if (st.error) {
+    mode = st.enabled ? 'fail' : 'off';
     title = st.enabled ? 'Обход не работает' : 'Обход выключен';
     sub = esc(st.error);
     if (st.conflict?.length) {
       taskRow = `<div class="hero-task"><button class="btn sm primary" data-action="conflict">Что мешает и как исправить</button></div>`;
     }
+  } else if (st.enabled && st.running === false) {
+    mode = 'busy';
+    title = 'Обход запускается';
+    sub = 'Ожидаем запуска движка';
   } else if (st.enabled) {
+    mode = 'ok';
     title = 'Обход работает';
     sub = `Стратегия <span class="mono">${esc(strategyLabel(st.strategy))}</span>`;
   } else {
     title = 'Обход выключен';
     sub = 'Сервисы открываются без обхода';
   }
-  return `<section class="panel hero-panel">
+  return `<section class="panel hero-panel" data-status-key="bypass" data-state="${mode}">
     <div class="hero">
-      ${mark(44)}
-      <div class="hero-text"><span class="hero-title">${title}</span><span class="hero-sub" title="${st.error ? esc(st.error) : ''}">${sub}</span></div>
+      <span class="hero-mark" aria-hidden="true">${mark(43)}</span>
+      <div class="hero-text"><h1 class="hero-title">${title}</h1><p class="hero-sub" title="${st.error ? esc(st.error) : ''}">${sub}</p></div>
       <button class="toggle ${st.enabled ? 'on' : ''}" role="switch" aria-checked="${st.enabled}" aria-label="Обход" data-action="toggle" ${task?.kind === 'select' ? 'disabled' : ''}></button>
     </div>
     ${taskRow}
@@ -481,7 +496,7 @@ function serviceRow(service, st) {
 
   // Причину поломки показываем целиком: в одну строку она не помещается и обрывается на полуслове.
   const subClass = (service.detail && service.state !== 'ok') || service.id === 'telegram' ? 'row-sub wrap' : 'row-sub';
-  return `<div class="row">
+  return `<div class="row service-row" data-service="${esc(service.id)}" data-status-key="service-${esc(service.id)}" data-state="${esc(trailing ? 'connect' : label)}" data-status="${kind}">
     <span class="tile">${icon(meta.icon)}</span>
     <span class="row-text"><span class="row-title">${esc(service.title)}</span><span class="${subClass}" title="${esc(sub)}">${esc(sub)}</span></span>
     ${trailing || badge(kind, label)}
@@ -552,9 +567,9 @@ function mainView(st) {
     ${vpn}
     ${selectNote(st)}
     ${quick}
-    <section class="stack">
+    <section class="stack service-stack">
       <div class="section-label"><span>Сервисы</span></div>
-      <div class="panel">${services.map((s) => serviceRow(s, st)).join('')}</div>
+      <div class="panel service-list">${services.map((s) => serviceRow(s, st)).join('')}</div>
     </section>
     <div class="grid-2">
       <button class="btn" data-action="open" data-screen="diagnose">${icon('pulse', 17)}<span>Не работает?</span></button>
@@ -579,7 +594,7 @@ function setupView(st) {
         <h1 class="display">Скачаем набор стратегий</h1>
         <p class="lead">FI берёт стратегии обхода из проекта zapret-discord-youtube. Архив весит около 1,5 МБ, его подлинность проверяется по опубликованному хешу.</p>
       </section>
-      ${task ? `<section class="stack"><div class="progress-head"><span>${esc(task.current || 'Готовимся')}</span></div>${progress(task.done, task.total)}</section>` : ''}
+      ${task ? `<section class="stack"><div class="progress-head"><span>${esc(task.current || 'Готовимся')}</span></div>${progress(task)}</section>` : ''}
       ${error && !task ? `<p class="field-error">${esc(error)}</p>` : ''}
       <div class="setup-actions">
         <button class="btn primary full" data-action="base-update" ${st.task ? 'disabled' : ''}>${task ? `${spinner()}<span>Скачиваем…</span>` : `<span>${error ? 'Попробовать снова' : 'Скачать набор'}</span>`}</button>
@@ -610,7 +625,7 @@ function setupView(st) {
         <span>${task.done === 0 ? 'Проверяем сеть без обхода' : selectStep(task)}</span>
         <span class="mono muted">${task.done ? esc(strategyLabel(task.current)) : ''}</span>
       </div>
-      ${progress(task.done, task.total)}
+      ${progress(task)}
     </section>
     <div class="setup-actions">
       <button class="btn full" data-action="hide">Свернуть в трей</button>
@@ -933,7 +948,7 @@ function settingsView(st) {
       <div class="section-label"><span>Обход</span></div>
       <div class="panel">
         <div class="settings-row">
-          <span class="row-text"><span class="row-title-sm">Чинить автоматически</span><span class="row-sub wrap">Если сервис перестал работать и через минуту это подтвердилось, подобрать стратегию заново. Пока включён VPN, проверки на паузе.</span></span>
+          <span class="row-text"><span class="row-title-sm">Чинить автоматически</span><span class="row-sub wrap">При повторном сбое FI ищет стратегию, которая восстановит сервис и сохранит доступ к важным адресам. При включённом VPN автоподбор на паузе.</span></span>
           <button class="toggle ${st.auto_fix ? 'on' : ''}" role="switch" aria-checked="${st.auto_fix}" aria-label="Чинить автоматически" data-action="auto-fix"></button>
         </div>
         <div class="settings-row column">
@@ -1375,17 +1390,19 @@ function cfPrograms(st) {
   if (!inRow) notes.push(said);
   if (apps.length && p.proxy && (p.conns || p.failed)) {
     const viaWorker = Math.max(0, (p.conns ?? 0) - (p.direct ?? 0));
+    const direct = Math.max(0, (p.direct ?? 0) - (p.local ?? 0));
     notes.push(
-      `<p class="note">Через Cloudflare прошло ${count(viaWorker)} ${plural(viaWorker, 'соединение', 'соединения', 'соединений')} программ${
-        p.direct ? `, напрямую — ${count(p.direct)} (к этим сайтам воркер не подключается: обычно они сами стоят за Cloudflare)` : ''
-      }${p.failed ? `, не открылось ${count(p.failed)}${p.last_error ? ` — ${esc(p.last_error)}` : ''}` : ''}.</p>`,
+      `<p class="note">Получили ответ через Worker — ${count(viaWorker)}, напрямую — ${count(direct)}${
+        p.local ? `, по локальной сети — ${count(p.local)}` : ''
+      }.</p>`,
     );
+    if (p.failed) notes.push(`<p class="note warn">Сбоев до ответа — ${count(p.failed)}.${p.last_error ? ` Последний сбой — ${esc(p.last_error)}` : ''}</p>`);
   }
   return `<section class="stack">
       <div class="section-label"><span>Программы через Cloudflare</span></div>
       <div class="panel">
         <div class="settings-row column">
-          <span class="row-text"><span class="row-title-sm">Запуск программы через воркер</span><span class="row-sub wrap">FI запускает программу так, что её интернет идёт через ваш воркер — с не российского адреса. Подходит программам, которые умеют работать через прокси: браузеры, Spotify и другие на Chromium и Electron, многие лаунчеры и утилиты. Сайты, которые сами стоят за Cloudflare (Discord, ChatGPT), воркер открыть не может — к ним программа пойдёт напрямую. Игры и звонки ходят по UDP — их так не провести.</span></span>
+          <span class="row-text"><span class="row-title-sm">Запуск программы через воркер</span><span class="row-sub wrap">FI передаёт программе настройки HTTP-прокси. Worker принимает TCP-соединения через этот прокси. Сайты за Cloudflare, включая Discord и ChatGPT, открываются напрямую. UDP-трафик игр и звонков идёт по обычному маршруту.</span></span>
           <div class="button-row"><button class="btn sm" data-action="program-add" ${s.busy ? 'disabled' : ''}>Добавить программу…</button></div>
           ${notes.join('')}
         </div>
@@ -1410,9 +1427,29 @@ const root = document.getElementById('app');
 let lastHTML = '';
 let shownScreen = ''; // какой экран уже показан: при смене он появляется с анимацией
 let enteredAt = 0; // когда он показан: от этого времени считаются анимации (--since в app.css)
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const motionEnabled = () => state.look?.motion !== false && !reducedMotion.matches;
 
 // appearKey — по чему узнать итог проверки или строку сообщения: появившиеся только что выезжают.
 const appearKey = (el) => `${el.className.replace(' appear', '')}|${el.textContent}`;
+
+function updateMotion(previousStatus, previousProgress) {
+  for (const el of root.querySelectorAll('[data-status-key]')) {
+    const before = previousStatus.get(el.dataset.statusKey);
+    if (before !== undefined && before !== el.dataset.state) {
+      el.querySelector('.badge, .hero-mark')?.classList.add('state-change');
+    }
+  }
+  const progress = root.querySelector('.progress:not(.indeterminate)');
+  if (!previousProgress || !progress || progress.dataset.progress !== previousProgress.dataset.progress) return;
+  const fill = progress.firstElementChild;
+  const before = parseFloat(previousProgress.firstElementChild.style.width);
+  const now = parseFloat(fill.style.width);
+  if (now > before) {
+    fill.style.setProperty('--progress-from', before / now);
+    fill.classList.add('progress-change');
+  }
+}
 
 const FOCUS_KEYS = ['action', 'screen', 'mode', 'host', 'service', 'fix', 'game', 'path', 'value', 'name'];
 
@@ -1459,27 +1496,36 @@ function render() {
   // Новый экран выезжает снизу (анимации в app.css; при выключенных анимациях класс ничего не делает).
   // Перерисовка того же экрана заменяет все элементы, поэтому анимации считаются от времени его
   // показа: иначе каждое обновление (новые цифры, ход подбора) проигрывало бы появление заново.
-  const screen = state.unavailable || !state.status ? '' : `${state.screen}:${Boolean(state.status.strategy)}`;
+  const screen = state.unavailable ? 'unavailable' : !state.status ? 'loading'
+    : state.screen === 'main' && !state.status.strategy ? 'setup' : state.screen;
   const entering = screen !== shownScreen;
   if (entering) {
     shownScreen = screen;
     enteredAt = performance.now();
   }
-  const had = entering ? null : new Set([...root.querySelectorAll('.notice-line, .result')].map(appearKey));
+  const animate = !entering && motionEnabled();
+  const had = animate ? new Set([...root.querySelectorAll('.notice-line, .result')].map(appearKey)) : null;
+  const previousStatus = animate
+    ? new Map([...root.querySelectorAll('[data-status-key]')].map((el) => [el.dataset.statusKey, el.dataset.state]))
+    : null;
+  const previousProgress = animate ? root.querySelector('.progress:not(.indeterminate)') : null;
+  const scroll = root.scrollTop;
   root.style.setProperty('--since', `${Math.round(performance.now() - enteredAt)}ms`);
   root.classList.add('screen-enter');
   root.innerHTML = html;
+  root.scrollTop = entering ? 0 : scroll;
   if (had) {
     for (const el of root.querySelectorAll('.notice-line, .result')) {
       if (!had.has(appearKey(el))) el.classList.add('appear');
     }
   }
-  if (!focus) return;
+  if (previousStatus) updateMotion(previousStatus, previousProgress);
+  if (!focus || entering) return;
   const target = focus.id
     ? document.getElementById(focus.id)
     : [...root.querySelectorAll('[data-action]')].find((el) => FOCUS_KEYS.every((k, i) => el.dataset[k] === focus.data[i]));
   if (target && !target.disabled) {
-    target.focus();
+    target.focus({ preventScroll: true });
     if (focus.start != null && target.setSelectionRange) target.setSelectionRange(focus.start, focus.end);
   }
 }
@@ -1655,7 +1701,7 @@ function cfUpdate() {
 // прокрутки они остались бы под кромкой окна.
 function showProgram(path) {
   const row = [...document.querySelectorAll('[data-action="program-run"]')].find((el) => el.dataset.path === path);
-  (row?.closest('.quick, .settings-row') ?? document.querySelector('.quick'))?.scrollIntoView({ block: 'nearest', behavior: state.look?.motion === false ? 'auto' : 'smooth' });
+  (row?.closest('.quick, .settings-row') ?? document.querySelector('.quick'))?.scrollIntoView({ block: 'nearest', behavior: motionEnabled() ? 'smooth' : 'auto' });
 }
 
 async function programAdd() {
@@ -1669,7 +1715,7 @@ async function programAdd() {
   else if (data.status) {
     state.status = data.status;
     s.path = data.path ?? '';
-    s.notice = 'Программа добавлена. Нажмите «Запустить» — она откроется через Cloudflare.';
+    s.notice = 'Программа добавлена. Кнопка «Запустить» передаст ей настройки прокси FI.';
   }
   render();
   if (s.path && s === state.programs) showProgram(s.path);
@@ -1689,7 +1735,7 @@ async function programRun(path, restart = false) {
   else if (data.running) s.confirm = path;
   else if (data.started) {
     s.notice = data.chromium
-      ? `Программа «${name}» запущена через Cloudflare.`
+      ? `Программа «${name}» запущена с прокси FI. Статистика маршрутов появится, когда программа установит соединения.`
       : `Программа «${name}» запущена. Через Cloudflare пойдёт всё, что она открывает с учётом настроек прокси. Если программа их не читает и её сайты не открываются, добавьте их в «Сайты через воркер».`;
   }
   render();

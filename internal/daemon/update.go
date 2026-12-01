@@ -86,7 +86,7 @@ func (d *Daemon) StartBaseUpdate() error {
 		}
 		if reselect {
 			d.log.Info("выбранной стратегии нет в новом наборе — подбираю заново")
-			if err := d.startSelect(false); err != nil {
+			if err := d.startSelect(false, nil); err != nil {
 				d.log.Warn("подбор не запущен", "err", err)
 			}
 		}

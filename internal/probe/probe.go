@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"net"
+	"net/http"
 	"strconv"
 	"sync"
 	"time"
@@ -20,6 +21,8 @@ type Prober struct {
 	// Retries — повторы после сбоя, который бывает и от случайных потерь:
 	// один таймаут не должен решать судьбу стратегии.
 	Retries int
+	// DiscordImages is set for checks using FI's active local browser proxy.
+	DiscordImages *http.Client
 
 	// Подмены для тестов.
 	lookup  func(ctx context.Context, host string) (ip string, st Status, detail string)
@@ -84,6 +87,11 @@ func (p *Prober) Check(ctx context.Context, t Target) Result {
 }
 
 func (p *Prober) attempt(ctx context.Context, t Target) Result {
+	if p.DiscordImages != nil && t.Group == "discord" && t.Kind == KindImage {
+		var r Result
+		p.proxyImage(ctx, t, &r)
+		return r
+	}
 	lookup := p.lookup
 	if lookup == nil {
 		lookup = p.resolve

@@ -71,72 +71,57 @@ const (
 	cantReachMax = 2000
 )
 
-// unreachable — воркер к сайту не подключится до времени until; cloudflare — потому что сайт
-// стоит за Cloudflare, а не потому, что сервер сейчас не отвечает.
-type unreachable struct {
-	until      time.Time
-	cloudflare bool
+type workerDestination struct {
+	host string
+	port int // Zero marks a Cloudflare destination on every port.
 }
 
-// refusedByPlatform — воркер закрыл соединение, потому что Cloudflare не дал ему подключиться
-// к адресу сайта.
+// refusedByPlatform reports whether the platform denied the TCP destination.
 func refusedByPlatform(reason string) bool {
 	return strings.Contains(reason, "cannot connect to the specified address")
 }
 
 func hostKey(host string) string { return strings.ToLower(strings.TrimSuffix(host, ".")) }
 
-func (s *Server) noteCantReach(host string, d time.Duration, cloudflare bool) {
+func (s *Server) noteCantReach(host string, port int, d time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cantReach == nil || len(s.cantReach) > cantReachMax {
-		s.cantReach = map[string]unreachable{}
+	if s.cantReach == nil || len(s.cantReach) >= cantReachMax {
+		s.cantReach = make(map[workerDestination]time.Time)
 	}
-	s.cantReach[hostKey(host)] = unreachable{until: time.Now().Add(d), cloudflare: cloudflare}
+	s.cantReach[workerDestination{hostKey(host), port}] = time.Now().Add(d)
 }
 
-// workerCantReach — помнится, что воркер к этому сайту подключиться не может; cloudflare —
-// потому что сайт стоит за Cloudflare.
-func (s *Server) workerCantReach(host string) (cant, cloudflare bool) {
+func (s *Server) cantReachError(host string, port int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	u := s.cantReach[hostKey(host)]
-	if !time.Now().Before(u.until) {
-		return false, false
-	}
-	return true, u.cloudflare
-}
-
-// cantReachError — почему воркер к сайту не подключится; nil — такого не помнится.
-func (s *Server) cantReachError(host string) error {
-	cant, cloudflare := s.workerCantReach(host)
-	switch {
-	case !cant:
-		return nil
-	case cloudflare:
+	now, key := time.Now(), hostKey(host)
+	if now.Before(s.cantReach[workerDestination{key, 0}]) {
 		return fmt.Errorf("%s: %w", host, ErrBehindCloudflare)
 	}
-	return fmt.Errorf("%s: %w", host, errWorkerRefused)
+	if now.Before(s.cantReach[workerDestination{key, port}]) {
+		return fmt.Errorf("%s: %w", net.JoinHostPort(host, strconv.Itoa(port)), errWorkerRefused)
+	}
+	return nil
 }
 
-// refused — Cloudflare не дал воркеру подключиться к сайту. Ближайшие минуты сайт через воркер
-// не водим; если его адреса из диапазонов Cloudflare — это надолго. Возвращает причину.
-func (s *Server) refused(host string) error {
-	if err := s.cantReachError(host); err != nil {
+// refused caches a failed connection by host and port. Cloudflare IPs affect every port.
+func (s *Server) refused(host string, port int) error {
+	if err := s.cantReachError(host, port); err != nil {
 		return err
 	}
-	s.noteCantReach(host, refusedFor, false)
+	s.noteCantReach(host, port, refusedFor)
 	if s.Log != nil {
-		s.Log.Info("воркер не смог подключиться к сайту — ближайшие минуты этот сайт идёт мимо воркера", "site", host)
+		s.Log.Info("воркер не смог подключиться — к этому порту временно идём напрямую", "site", host, "port", port)
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		if s.allCloudflare(s.lookupIPs(ctx, host)) {
-			s.noteCantReach(host, behindCFFor, true)
+			s.noteCantReach(host, 0, behindCFFor)
 		}
 	}()
-	return fmt.Errorf("%s: %w", host, errWorkerRefused)
+	return fmt.Errorf("%s: %w", net.JoinHostPort(host, strconv.Itoa(port)), errWorkerRefused)
 }
 
 // allCloudflare — у сайта есть адреса, и все они принадлежат Cloudflare.
@@ -161,7 +146,7 @@ func (s *Server) lookupIPs(ctx context.Context, host string) []string {
 // к такому не подключится никогда. Адрес ищется с кэшем, так что повторный вопрос ничего не стоит.
 func (s *Server) BehindCloudflare(ctx context.Context, host string) bool {
 	host = hostKey(host)
-	if cant, cloudflare := s.workerCantReach(host); cant && cloudflare {
+	if errors.Is(s.cantReachError(host, 0), ErrBehindCloudflare) {
 		return true
 	}
 	if ip := net.ParseIP(host); ip != nil {
@@ -170,14 +155,14 @@ func (s *Server) BehindCloudflare(ctx context.Context, host string) bool {
 	if !s.allCloudflare(s.lookupIPs(ctx, host)) {
 		return false
 	}
-	s.noteCantReach(host, behindCFFor, true)
+	s.noteCantReach(host, 0, behindCFFor)
 	return true
 }
 
 // WorkerCantReach — вести сайт через воркер сейчас бессмысленно: он стоит за Cloudflare или
 // воркер только что не смог к нему подключиться.
-func (s *Server) WorkerCantReach(ctx context.Context, host string) bool {
-	if cant, _ := s.workerCantReach(host); cant {
+func (s *Server) WorkerCantReach(ctx context.Context, host string, port int) bool {
+	if s.cantReachError(host, port) != nil {
 		return true
 	}
 	return s.BehindCloudflare(ctx, host)
@@ -191,7 +176,7 @@ func (s *Server) KnownBehindCloudflare(hosts []string) []string {
 	var out []string
 	now := time.Now()
 	for _, h := range hosts {
-		if u := s.cantReach[hostKey(h)]; u.cloudflare && now.Before(u.until) {
+		if now.Before(s.cantReach[workerDestination{hostKey(h), 0}]) {
 			out = append(out, h)
 		}
 	}

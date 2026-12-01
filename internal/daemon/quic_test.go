@@ -19,6 +19,17 @@ func TestQUICOnlyFailureTurnsQUICOff(t *testing.T) {
 	if !quicOnly(quicFail) || quicOnly(dpi) || quicOnly(quicFail[:1]) {
 		t.Fatal("quicOnly: только QUIC — да; QUIC вместе с другой поломкой или без поломок — нет")
 	}
+	controls := probe.ReferenceTargets()
+	oneControl := append(append([]probe.Result{}, quicFail...),
+		probe.Result{Target: controls[0], Status: probe.TCPFail},
+		probe.Result{Target: controls[1], Status: probe.OK})
+	if !quicOnly(oneControl) {
+		t.Fatal("one failed control must not block the QUIC fallback")
+	}
+	oneControl[len(oneControl)-1].Status = probe.TCPFail
+	if quicOnly(oneControl) {
+		t.Fatal("a network outage must not switch off QUIC")
+	}
 
 	var applied []bool
 	old := setBrowserQUIC

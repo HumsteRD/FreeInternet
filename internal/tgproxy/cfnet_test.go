@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -122,7 +123,7 @@ func TestWorkerRefusalRemembered(t *testing.T) {
 	if _, err := s.dialWorkerTCP(ctx, "cf.example", 443); !errors.Is(err, errWorkerRefused) || hits != 1 {
 		t.Fatalf("повторное обращение ушло к воркеру: запросов %d, %v", hits, err)
 	}
-	if !s.WorkerCantReach(ctx, "cf.example") {
+	if !s.WorkerCantReach(ctx, "cf.example", 443) {
 		t.Fatal("сайт должен помниться недоступным для воркера")
 	}
 	// Адрес сайта не у Cloudflare: это «сервер не отвечает», а не «сайт стоит за Cloudflare» —
@@ -130,8 +131,11 @@ func TestWorkerRefusalRemembered(t *testing.T) {
 	if s.BehindCloudflare(ctx, "cf.example") || len(s.KnownBehindCloudflare([]string{"cf.example"})) != 0 {
 		t.Fatal("сайт с адресом не из Cloudflare назван сайтом за Cloudflare")
 	}
+	if s.WorkerCantReach(ctx, "CF.Example.", 80) {
+		t.Fatal("refusal on port 443 must not affect port 80")
+	}
 	// Другие сайты это не задевает.
-	if cant, _ := s.workerCantReach("other.example"); cant {
+	if s.cantReachError("other.example", 443) != nil {
 		t.Fatal("отказ распространился на другой сайт")
 	}
 }
@@ -162,6 +166,9 @@ func TestWorkerRefusalBehindCloudflare(t *testing.T) {
 	}
 	if got := s.KnownBehindCloudflare([]string{"cf.example"}); len(got) != 1 {
 		t.Fatal("сайт за Cloudflare не узнан после отказа воркера")
+	}
+	if !s.WorkerCantReach(ctx, "cf.example", 80) {
+		t.Fatal("Cloudflare IP restriction must apply on every port")
 	}
 	if _, err := s.dialWorkerTCP(ctx, "cf.example", 443); !errors.Is(err, ErrBehindCloudflare) || hits != 1 {
 		t.Fatalf("повторное обращение: запросов к воркеру %d, %v", hits, err)
@@ -214,13 +221,14 @@ func TestAppProxyDirectBehindCloudflare(t *testing.T) {
 	if code, got := tunnel(t, srv, target); code != http.StatusOK || got != "напрямую:ping" || hits != 1 {
 		t.Fatalf("повтор: %d %q, запросов к воркеру %d", code, got, hits)
 	}
-	if st := p.Stats(); st.Direct != 1 || st.Conns != 2 {
+	if st := p.Stats(); st.Direct != 1 || st.Conns != 1 || st.Failed != 1 ||
+		!strings.Contains(st.LastError, "cf.example") {
 		t.Fatalf("счётчики: %+v", st)
 	}
 
 	// Сайт, про который известно заранее (адреса из диапазонов Cloudflare), к воркеру не идёт вовсе.
-	s.noteCantReach("known.example", time.Hour, true)
-	if conn, err := p.open(context.Background(), "known.example", port); err != nil || hits != 1 {
+	s.noteCantReach("known.example", 0, time.Hour)
+	if conn, route, err := p.open(context.Background(), "known.example", port); err != nil || route != appDirect || hits != 1 {
 		t.Fatalf("известный сайт за Cloudflare: %v, запросов к воркеру %d", err, hits)
 	} else {
 		io.WriteString(conn, "x")

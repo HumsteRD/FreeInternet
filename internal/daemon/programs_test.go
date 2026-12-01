@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -64,6 +66,87 @@ func TestPrograms(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitListening(t, addr, true)
+}
+
+func TestAppListSurvivesConfigWriteFailure(t *testing.T) {
+	d := cloudDaemon(t, &cloud{token: goodToken})
+	const saved = "C:/Tools/Saved.exe"
+	const added = "C:/Tools/Added.exe"
+	if err := d.AddApp(saved); err != nil {
+		t.Fatal(err)
+	}
+	goodDir := d.dataDir
+	d.dataDir = filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(d.dataDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.AddApp(added); err == nil {
+		t.Fatal("adding the app should fail when the config cannot be written")
+	}
+	if err := d.RemoveApp(saved); err == nil {
+		t.Fatal("removing the app should fail when the config cannot be written")
+	}
+	if apps := d.Status().Programs.Apps; len(apps) != 1 || apps[0].Path != saved {
+		t.Fatalf("unsaved changes leaked into the program list: %+v", apps)
+	}
+	d.dataDir = goodDir
+	if err := d.AddApp(added); err != nil {
+		t.Fatal(err)
+	}
+	if apps := d.Status().Programs.Apps; len(apps) != 2 || apps[1].Path != added {
+		t.Fatalf("adding the app again did not persist it: %+v", apps)
+	}
+}
+
+func TestProgramsCanImmediatelyReuseListener(t *testing.T) {
+	d := cloudDaemon(t, &cloud{token: goodToken})
+	d.cfg.Telegram.Enabled, d.cfg.Telegram.Worker = true, "fi.example.workers.dev"
+	d.startTelegram()
+
+	const path = "C:/Tools/App.exe"
+	wantAddr := programsAddr(d.cfg.Telegram.Port)
+	for range 10 {
+		if err := d.AddApp(path); err != nil {
+			t.Fatal(err)
+		}
+		if st := d.Status().Programs; st.Proxy != wantAddr || !st.Listening || st.Error != "" {
+			t.Fatalf("proxy should be ready after adding an app: %+v", st)
+		}
+		if err := d.RemoveApp(path); err != nil {
+			t.Fatal(err)
+		}
+		if st := d.Status().Programs; st.Proxy != "" || st.Listening {
+			t.Fatalf("proxy should release its port after removing the last app: %+v", st)
+		}
+	}
+}
+
+func TestProgramsRetryAfterPortConflict(t *testing.T) {
+	d := cloudDaemon(t, &cloud{token: goodToken})
+	d.cfg.Telegram.Enabled, d.cfg.Telegram.Worker = true, "fi.example.workers.dev"
+	addr := programsAddr(d.cfg.Telegram.Port)
+	blocker, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	d.startTelegram()
+
+	const path = "C:/Tools/App.exe"
+	if err := d.AddApp(path); err != nil {
+		t.Fatal(err)
+	}
+	if st := d.Status().Programs; st.Proxy != "" || st.Error == "" || len(st.Apps) != 1 {
+		t.Fatalf("port conflict must keep the app and report the failure: %+v", st)
+	}
+	if err := blocker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d.retryPrograms()
+	d.retryPrograms()
+	if st := d.Status().Programs; st.Proxy != addr || st.Error != "" || len(st.Apps) != 1 {
+		t.Fatalf("retry should open the proxy without duplicating the app: %+v", st)
+	}
 }
 
 func waitListening(t *testing.T, addr string, want bool) {

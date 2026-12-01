@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestAppProxy: программа, запущенная через FI, ходит на любые сайты — и всё идёт через воркер.
@@ -97,9 +98,85 @@ func TestAppProxyLocalDirect(t *testing.T) {
 	if string(body) != "локальный сервер" {
 		t.Fatalf("локальный адрес: %d %q", resp.StatusCode, body)
 	}
+	if st := p.Stats(); st.Conns != 1 || st.Direct != 1 || st.Local != 1 {
+		t.Fatalf("local connection statistics: %+v", st)
+	}
 	for host, want := range map[string]bool{"localhost": true, "192.168.1.10": true, "10.0.0.5": true, "printer.local": true, "example.com": false, "8.8.8.8": false} {
 		if got := localTarget(host); got != want {
 			t.Errorf("localTarget(%q) = %v", host, got)
 		}
+	}
+}
+
+func TestAppProxyClosesTunnelOnStop(t *testing.T) {
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	tunnelConn, origin := net.Pipe()
+	defer origin.Close()
+	p := &AppProxy{dial: func(context.Context, string, int) (net.Conn, error) {
+		return tunnelConn, nil
+	}}
+	done := make(chan error, 1)
+	go func() { done <- p.Serve(ctx, l) }()
+
+	client, err := net.DialTimeout("tcp4", l.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	client.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := fmt.Fprint(client, "CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(client)
+	resp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT: %v, %v", resp, err)
+	}
+	if st := p.Stats(); st.Conns != 0 || st.Failed != 0 {
+		t.Fatalf("CONNECT before the first upstream response: %+v", st)
+	}
+
+	cancel()
+	if _, err := reader.ReadByte(); err != io.EOF {
+		t.Fatalf("client tunnel remained open after cancellation: %v", err)
+	}
+	origin.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := origin.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("upstream tunnel remained open after cancellation: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("proxy listener did not stop")
+	}
+	if st := p.Stats(); st.Conns != 0 || st.Failed != 0 {
+		t.Fatalf("canceled tunnel should not count as a response or failure: %+v", st)
+	}
+}
+
+func TestAppProxyForwardCountsFailureBeforeHeaders(t *testing.T) {
+	p := &AppProxy{dial: func(context.Context, string, int) (net.Conn, error) {
+		ours, theirs := net.Pipe()
+		go func() {
+			defer theirs.Close()
+			_, _ = http.ReadRequest(bufio.NewReader(theirs))
+		}()
+		return ours, nil
+	}}
+	w := httptest.NewRecorder()
+	p.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://update.example.org/check", nil))
+	if st := p.Stats(); w.Code != http.StatusBadGateway || st.Conns != 0 || st.Failed != 1 ||
+		!strings.Contains(st.LastError, "update.example.org:80") {
+		t.Fatalf("response code %d, statistics %+v", w.Code, st)
 	}
 }

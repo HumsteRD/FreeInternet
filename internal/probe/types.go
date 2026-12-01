@@ -19,6 +19,7 @@ const (
 	Slow        Status = "SLOW"         // данные идут, но скорость как у замедления
 	QUICFail    Status = "QUIC_FAIL"    // QUIC/HTTP3 не проходит
 	UDPFail     Status = "UDP_FAIL"     // нет ответа STUN — так выглядит блокировка звонков и голоса
+	HTTPError   Status = "HTTP_ERROR"   // CDN ответил, но не вернул запрошенный ресурс
 	HTTPBlocked Status = "HTTP_BLOCKED" // сервер ответил 451
 	IPBlocked   Status = "IP_BLOCKED"   // сервер молчит и для сайта не из списков блокировок — адрес закрыт целиком
 	Failed      Status = "ERROR"        // прочая ошибка
@@ -29,6 +30,7 @@ type Kind string
 
 const (
 	KindTLS    Kind = "tls"    // только рукопожатие
+	KindImage  Kind = "image"  // GET, проверка HTTP-ответа и чтение картинки
 	KindPage   Kind = "page"   // GET и чтение тела: ловит обрыв на 16–20 КБ и замедление
 	KindUpload Kind = "upload" // POST 64 КБ случайных данных — метод dpi-checkers для хостингов
 	KindQUIC   Kind = "quic"   // рукопожатие QUIC с ALPN h3

@@ -8,10 +8,42 @@ import (
 	"time"
 )
 
+// Discord documents this public animated emoji. It is large enough to expose
+// a download stalling around 16–20 KiB, and both CDN hosts serve it.
+const discordImagePath = "/emojis/392938283556143104.gif?size=128"
+
+// Both external image proxy hosts can serve this public default avatar.
+const discordPreviewPath = "/external/2dZVVL6feMSM7lxfFkKVW__LToSOzmToSEmocJV5vcA/https/cdn.discordapp.com/embed/avatars/0.png"
+
+const ReferenceGroup = "reference"
+
+// ReferenceTargets probe separate networks so one failing provider does not imply a connection outage.
+func ReferenceTargets() []Target {
+	return []Target{
+		{Name: "Google (контроль)", Group: ReferenceGroup, Kind: KindPage, Host: "www.google.com", Weight: 1},
+		{Name: "Яндекс (контроль)", Group: ReferenceGroup, Kind: KindPage, Host: "ya.ru", Path: "/robots.txt", Weight: 1},
+	}
+}
+
+// ReferencesOffline reports whether at least one control was checked and none responded.
+func ReferencesOffline(results []Result) bool {
+	checked := false
+	for _, r := range results {
+		if r.Target.Group != ReferenceGroup {
+			continue
+		}
+		if r.Status == OK || r.Status == Slow {
+			return false
+		}
+		checked = true
+	}
+	return checked
+}
+
 // DefaultTargets — базовый набор проверок по сервисам.
 // Страницы выбраны так, чтобы ответ был больше 64 КБ: иначе обрыв на 16–20 КБ не увидеть.
 func DefaultTargets() []Target {
-	return []Target{
+	return append([]Target{
 		{Name: "YouTube: сайт", Group: "youtube", Kind: KindPage, Host: "www.youtube.com", Weight: 2},
 		{Name: "YouTube: превью", Group: "youtube", Kind: KindPage, Host: "i.ytimg.com", Path: "/vi/dQw4w9WgXcQ/maxresdefault.jpg", Weight: 2},
 		// Видеосервер принимает 64 КБ и отвечает 404 — этого хватает, чтобы поймать обрыв на 16–20 КБ.
@@ -21,12 +53,11 @@ func DefaultTargets() []Target {
 
 		{Name: "Discord: сайт", Group: "discord", Kind: KindPage, Host: "discord.com", Weight: 2},
 		{Name: "Discord: gateway", Group: "discord", Kind: KindTLS, Host: "gateway.discord.gg", Weight: 3},
-		// Картинки, вложения и аватары Discord. Рукопожатие проходит и тогда, когда передача
-		// замирает на 16–20 КБ, поэтому проверяется отправка 64 КБ, как у видеосервера YouTube.
-		// Внешние картинки (превью ссылок) весят 1: их сбой учитывается в подборе, но сам его не запускает.
-		{Name: "Discord: CDN", Group: "discord", Kind: KindUpload, Host: "cdn.discordapp.com", Weight: 2},
-		{Name: "Discord: картинки", Group: "discord", Kind: KindUpload, Host: "media.discordapp.net", Weight: 2},
-		{Name: "Discord: внешние картинки", Group: "discord", Kind: KindUpload, Host: "images-ext-1.discordapp.net", Weight: 1},
+		{Name: "Discord: CDN", Group: "discord", Kind: KindImage, Host: "cdn.discordapp.com", Path: discordImagePath, Weight: 2},
+		{Name: "Discord: картинки", Group: "discord", Kind: KindImage, Host: "media.discordapp.net", Path: discordImagePath, Weight: 2},
+		// External previews are a secondary signal in strategy selection.
+		{Name: "Discord: внешние картинки 1", Group: "discord", Kind: KindImage, Host: "images-ext-1.discordapp.net", Path: discordPreviewPath, Weight: 1},
+		{Name: "Discord: внешние картинки 2", Group: "discord", Kind: KindImage, Host: "images-ext-2.discordapp.net", Path: discordPreviewPath, Weight: 1},
 		{Name: "Discord: обновления", Group: "discord", Kind: KindTLS, Host: "updates.discord.com", Weight: 1},
 		// Отсюда приложение Discord скачивает обновления; если сервер недоступен,
 		// оно висит на «Checking for updates…».
@@ -49,9 +80,7 @@ func DefaultTargets() []Target {
 		{Name: "Instagram", Group: "blocked", Kind: KindPage, Host: "www.instagram.com", Weight: 1},
 		{Name: "X (Twitter)", Group: "blocked", Kind: KindPage, Host: "x.com", Weight: 1},
 		{Name: "RuTracker", Group: "blocked", Kind: KindPage, Host: "rutracker.org", Path: "/forum/index.php", Weight: 1},
-
-		{Name: "Google (контроль)", Group: "reference", Kind: KindPage, Host: "www.google.com", Weight: 1},
-	}
+	}, ReferenceTargets()...)
 }
 
 // hostingSuiteURL — набор сайтов на зарубежных хостингах от hyperion-cs/dpi-checkers (Apache-2.0).

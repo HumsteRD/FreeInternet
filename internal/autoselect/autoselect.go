@@ -15,12 +15,13 @@ import (
 )
 
 type Options struct {
-	BaseDir  string // набор: bin/winws.exe, lists/
-	GameMode string
-	Games    []string // игры для режима games
-	Ipset    lists.IpsetMode
-	Targets  []probe.Target
-	Prober   *probe.Prober
+	BaseDir         string // набор: bin/winws.exe, lists/
+	GameMode        string
+	Games           []string // игры для режима games
+	Ipset           lists.IpsetMode
+	Targets         []probe.Target
+	Prober          *probe.Prober
+	RecoveryTargets []probe.Target // Confirmed failures to prioritize in the short screening pass.
 
 	// BaselineName — имя первого прогона, без обхода.
 	BaselineName string
@@ -75,6 +76,12 @@ func Run(ctx context.Context, o Options, strategies []strategy.Strategy) ([]sele
 	o.start(0, total, name)
 	runs := []selector.Run{selector.NewRun(name, o.Prober.Run(ctx, o.Targets))}
 	o.done(0, total, runs[0])
+	references := reachableReferences(runs[0].Results)
+	affected := targetSet(o.RecoveryTargets)
+	fullRecoveryScore := 0
+	for target := range affected {
+		fullRecoveryScore += 2 * target.Weight
+	}
 
 	gameTCP, gameUDP := strategy.GamePortsFor(o.GameMode, o.Games)
 	vars := strategy.Vars{Bin: filepath.Join(o.BaseDir, "bin"), Lists: listsDir, GameTCP: gameTCP, GameUDP: gameUDP}
@@ -92,7 +99,8 @@ func Run(ctx context.Context, o Options, strategies []strategy.Strategy) ([]sele
 		run := measure(ctx, o, exe, s.Name, s.Expand(vars))
 		runs = append(runs, run)
 		o.done(step+i, total, run)
-		if o.StopWhenPerfect && perfect(run) {
+		if o.StopWhenPerfect && perfect(run) && preservesReferences(run, references) &&
+			weightedReach(run.Results, affected) == fullRecoveryScore {
 			break
 		}
 	}
@@ -145,20 +153,98 @@ type Choice struct {
 // Pick выбирает стратегию для постоянной работы — лучшую по сумме оценок.
 // Первый прогон считается прогоном без обхода. false — ни одна стратегия не запустилась.
 func Pick(runs []selector.Run) (Choice, bool) {
+	return pick(runs, nil)
+}
+
+// Recovery carries the confirmed failures and observations from the running strategy.
+type Recovery struct {
+	Targets  []probe.Target
+	Previous []probe.Result
+}
+
+// PickRecovery requires observable improvement on the affected targets. A
+// candidate must also keep high-priority targets that the current strategy opened.
+func PickRecovery(runs []selector.Run, current string, recovery Recovery) (Choice, bool) {
+	previous := recovery.Previous
+	for _, run := range runs {
+		if run.Strategy == current && run.Error == "" {
+			previous = run.Results
+			break
+		}
+	}
+	affected := targetSet(recovery.Targets)
+	scoreBefore := weightedReach(previous, affected)
+	protected := make(map[probe.Target]bool)
+	for _, result := range previous {
+		if result.Target.Weight >= 2 && result.Target.Host != "" && reached(result) {
+			protected[result.Target] = true
+		}
+	}
+	return pick(runs, func(candidate selector.Run) int {
+		if candidate.Strategy == current {
+			return 0
+		}
+		for _, result := range candidate.Results {
+			if protected[result.Target] && !reached(result) {
+				return 0
+			}
+		}
+		return weightedReach(candidate.Results, affected) - scoreBefore
+	})
+}
+
+func targetSet(targets []probe.Target) map[probe.Target]bool {
+	set := make(map[probe.Target]bool, len(targets))
+	for _, target := range targets {
+		set[target] = true
+	}
+	return set
+}
+
+func weightedReach(results []probe.Result, targets map[probe.Target]bool) int {
+	score := 0
+	for _, result := range results {
+		if !targets[result.Target] {
+			continue
+		}
+		switch result.Status {
+		case probe.OK:
+			score += 2 * result.Target.Weight
+		case probe.Slow:
+			score += result.Target.Weight
+		}
+	}
+	return score
+}
+
+func pick(runs []selector.Run, recoveryScore func(selector.Run) int) (Choice, bool) {
+	if len(runs) == 0 {
+		return Choice{}, false
+	}
 	scored, dropped := selector.DropUnreachable(runs)
 	var candidates []selector.Run
 	var broken []string
-	// Контрольный сайт, который открывался без обхода, при стратегии открываться обязан: иначе
-	// она ломает весь интернет (так бывает с syndata на всех соединениях), сколько бы очков ни набрала.
-	baseRef := len(scored) > 0 && referenceOK(scored[0])
-	for _, r := range scored[min(1, len(scored)):] {
-		switch {
-		case r.Error != "":
-		case baseRef && !referenceOK(r):
-			broken = append(broken, r.Strategy)
-		default:
-			candidates = append(candidates, r)
+	references := reachableReferences(runs[0].Results)
+	bestRecovery := 0
+	for i := 1; i < len(runs); i++ {
+		run := runs[i]
+		if run.Error != "" {
+			continue
 		}
+		if !preservesReferences(run, references) {
+			broken = append(broken, run.Strategy)
+			continue
+		}
+		if recoveryScore != nil {
+			score := recoveryScore(run)
+			if score <= 0 || score < bestRecovery {
+				continue
+			}
+			if score > bestRecovery {
+				candidates, bestRecovery = candidates[:0], score
+			}
+		}
+		candidates = append(candidates, scored[i])
 	}
 	best, ok := selector.BestOverall(candidates)
 	if !ok {
@@ -169,15 +255,29 @@ func Pick(runs []selector.Run) (Choice, bool) {
 	return Choice{Best: best, Needed: bestScore > baseScore, Dropped: dropped, Ranking: selector.Rank(candidates, RankingSize), Broken: broken}, true
 }
 
-// ReferenceGroup — группа контрольных целей: они открываются почти в любой сети.
-const ReferenceGroup = "reference"
+func reachableReferences(results []probe.Result) map[probe.Target]bool {
+	references := make(map[probe.Target]bool)
+	for _, result := range results {
+		if result.Target.Group == probe.ReferenceGroup && reached(result) {
+			references[result.Target] = true
+		}
+	}
+	return references
+}
 
-// referenceOK — в прогоне открылись все контрольные цели (или их не было).
-func referenceOK(r selector.Run) bool {
-	for _, res := range r.Results {
-		if res.Target.Group == ReferenceGroup && res.Status != probe.OK && res.Status != probe.Slow {
+func preservesReferences(run selector.Run, references map[probe.Target]bool) bool {
+	if len(references) == 0 {
+		return true
+	}
+	actual := reachableReferences(run.Results)
+	for target := range references {
+		if !actual[target] {
 			return false
 		}
 	}
 	return true
+}
+
+func reached(result probe.Result) bool {
+	return result.Status == probe.OK || result.Status == probe.Slow
 }

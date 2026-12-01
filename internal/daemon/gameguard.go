@@ -25,10 +25,12 @@ var (
 
 // gameTargets — контрольные сайты: им обход не нужен, но их пакеты идут через его драйвер.
 func gameTargets() []probe.Target {
-	return []probe.Target{
-		{Name: "Google (контроль)", Group: "reference", Kind: probe.KindTLS, Host: "www.google.com", Weight: 1},
-		{Name: "Яндекс (контроль)", Group: "reference", Kind: probe.KindTLS, Host: "ya.ru", Weight: 1},
+	targets := probe.ReferenceTargets()
+	for i := range targets {
+		targets[i].Kind = probe.KindTLS
+		targets[i].Path = ""
 	}
+	return targets
 }
 
 func (d *Daemon) internetOK(ctx context.Context) bool {

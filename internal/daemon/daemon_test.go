@@ -80,8 +80,9 @@ func TestSummarize(t *testing.T) {
 		t.Errorf("без связи youtube = %s, want %s", offline[0].State, StateUnknown)
 	}
 
-	if !regressed(services, summarize([]probe.Result{r("youtube", probe.TLSReset), r("reference", probe.OK)})) {
-		t.Error("поломка YouTube не замечена")
+	oneControl := summarize([]probe.Result{r("youtube", probe.OK), r("reference", probe.TCPFail), r("reference", probe.Slow)})
+	if oneControl[0].State != StateOK {
+		t.Errorf("a responding control must keep service status available: %+v", oneControl[0])
 	}
 }
 
@@ -238,50 +239,35 @@ func TestOfflineAndStrategyLabel(t *testing.T) {
 	}
 }
 
-func TestMinorOnly(t *testing.T) {
-	res := func(weight int, st probe.Status) probe.Result {
-		return probe.Result{Target: probe.Target{Weight: weight}, Status: st}
+func TestRecoveryRequiresRepeatedFailureOfSameTarget(t *testing.T) {
+	first := probe.Target{Group: "discord", Host: "cdn.discordapp.com", Weight: 2}
+	second := probe.Target{Group: "discord", Host: "media.discordapp.net", Weight: 2}
+	ref := probe.ReferenceTargets()
+	results := []probe.Result{
+		{Target: first, Status: probe.Freeze16K},
+		{Target: second, Status: probe.OK},
+		{Target: probe.Target{Group: userGroup, Host: "missing.example", Weight: 1}, Status: probe.TCPFail},
+		{Target: probe.Target{Group: userGroup, Host: "blocked.example", Weight: 1}, Status: probe.IPBlocked},
+		{Target: probe.Target{Group: userGroup, Host: "expired.example", Weight: 1}, Status: probe.HTTPError},
+		{Target: probe.Target{Group: userGroup, Host: "dns.example", Weight: 1}, Status: probe.DNSSpoof},
+		{Target: probe.Target{Group: "youtube", Kind: probe.KindQUIC, Weight: 2}, Status: probe.QUICFail},
+		{Target: ref[0], Status: probe.TLSTimeout},
+		{Target: ref[1], Status: probe.OK},
 	}
-	if !minorOnly([]probe.Result{res(1, probe.TLSTimeout), res(3, probe.OK)}) {
-		t.Error("завис только свой сайт — второстепенное, подбор подождёт")
+	before := recoveryTargets(results)
+	if !slices.Equal(before, []probe.Target{first}) {
+		t.Fatalf("recovery targets: %v", before)
 	}
-	if minorOnly([]probe.Result{res(1, probe.TLSTimeout), res(3, probe.TLSReset)}) {
-		t.Error("сломался gateway Discord — подбор нужен сразу")
+	if got := confirmedFailures(before, recoveryTargets(results)); !slices.Equal(got, []probe.Target{first}) {
+		t.Fatalf("a persistent failure should be eligible even without a previous healthy state: %v", got)
 	}
-	if minorOnly([]probe.Result{res(1, probe.TCPFail), res(2, probe.OK)}) {
-		t.Error("закрытый по адресу сайт стратегия не лечит — это не повод для подбора вовсе")
+	results[0].Status, results[1].Status = probe.OK, probe.Freeze16K
+	if got := confirmedFailures(before, recoveryTargets(results)); len(got) != 0 {
+		t.Fatalf("failures on different targets did not confirm each other: %v", got)
 	}
-}
-
-func TestRegressedOnlyWhenStrategyCanHelp(t *testing.T) {
-	prev := []Service{{ID: "discord", State: StateOK}}
-	ipBlock := summarize([]probe.Result{
-		{Target: probe.Target{Name: "Discord: сайт", Group: "discord"}, Status: probe.TCPFail},
-		{Target: probe.Target{Name: "Discord: CDN", Group: "discord"}, Status: probe.OK},
-	})
-	if regressed(prev, ipBlock) {
-		t.Error("сервер недоступен по адресу — подбор тут не поможет, а интернет прервёт")
-	}
-	dpi := summarize([]probe.Result{
-		{Target: probe.Target{Name: "Discord: сайт", Group: "discord"}, Status: probe.TLSReset},
-		{Target: probe.Target{Name: "Discord: CDN", Group: "discord"}, Status: probe.OK},
-	})
-	if !regressed(prev, dpi) {
-		t.Error("сброс соединения — помеха DPI, другая стратегия может помочь")
-	}
-	closed := summarize([]probe.Result{
-		{Target: probe.Target{Name: "Discord: сайт", Group: "discord"}, Status: probe.IPBlocked},
-		{Target: probe.Target{Name: "Discord: CDN", Group: "discord"}, Status: probe.OK},
-	})
-	if regressed(prev, closed) {
-		t.Error("адрес закрыт целиком — ни одна стратегия его не откроет")
-	}
-	// Перепроверка нужна для любой поломки: окно уведомляет только о подтверждённых.
-	if !broke(prev, ipBlock) || !broke(prev, dpi) {
-		t.Error("broke должен замечать любую поломку работавшего сервиса")
-	}
-	if broke(ipBlock, ipBlock) {
-		t.Error("сервис не работал и раньше — это не новая поломка")
+	results[len(results)-1].Status = probe.TCPFail
+	if got := recoveryTargets(results); len(got) != 0 {
+		t.Fatalf("a network outage should not confirm a service failure: %v", got)
 	}
 }
 

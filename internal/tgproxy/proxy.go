@@ -110,7 +110,7 @@ type Server struct {
 	workerPausedUntil time.Time // воркер молча закрывал соединения — до этого времени в обход него
 	// cantReach — сайты, к которым воркер подключиться не может (стоят за Cloudflare), и до
 	// какого времени это помнить: см. cfnet.go.
-	cantReach map[string]unreachable
+	cantReach map[workerDestination]time.Time
 	// plainPump — просить воркер пересылать данные сайтов по мере прихода, без чтения записями
 	// TLS: проверка VerifyPump показала, что быстрая пересылка в этом воркере не работает.
 	plainPump atomic.Bool
@@ -333,6 +333,7 @@ func (s *Server) NetworkChanged() {
 		active = append(active, up)
 	}
 	s.dnsCache, s.failed, s.workerPausedUntil = nil, nil, time.Time{}
+	s.cantReach = nil
 	s.mu.Unlock()
 	s.resetEdges()
 	s.setPreferred("")

@@ -25,6 +25,7 @@ import (
 type AppProxy struct {
 	Addr   string
 	Server *Server
+	Media  *WebProxy // Shares the browser proxy's Discord route cache when available.
 
 	// dial подменяется в тестах.
 	dial func(ctx context.Context, host string, port int) (net.Conn, error)
@@ -37,12 +38,21 @@ type AppProxy struct {
 // AppProxyStats — что прошло через прокси программ с его запуска.
 type AppProxyStats struct {
 	Listening bool      `json:"listening"`
-	Conns     int       `json:"conns"`                // открытых соединений всего
-	Direct    int       `json:"direct,omitempty"`     // из них мимо воркера: воркер к сайту не подключается
-	Failed    int       `json:"failed"`               // не открывшихся
+	Conns     int       `json:"conns"`                // Connections that received an upstream response.
+	Direct    int       `json:"direct,omitempty"`     // Of those, connections that did not use the Worker.
+	Local     int       `json:"local,omitempty"`      // Of Direct, connections to this computer or LAN.
+	Failed    int       `json:"failed"`               // Failures before an upstream response.
 	LastUsed  time.Time `json:"last_used,omitzero"`   // когда программа обращалась последний раз
 	LastError string    `json:"last_error,omitempty"` // почему не открылось последнее
 }
+
+type appRoute uint8
+
+const (
+	appWorker appRoute = iota
+	appDirect
+	appLocal
+)
 
 // Stats — снимок счётчиков.
 func (p *AppProxy) Stats() AppProxyStats {
@@ -59,12 +69,23 @@ func (p *AppProxy) ListenAndServe(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("адрес %s занят: %w", p.Addr, err)
 	}
-	srv := &http.Server{Handler: p, ReadHeaderTimeout: 10 * time.Second}
+	return p.Serve(ctx, l)
+}
+
+// Serve takes ownership of an already bound listener and stops serving when ctx is canceled.
+func (p *AppProxy) Serve(ctx context.Context, l net.Listener) error {
+	srv := &http.Server{
+		Handler:           p,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
 	stop := context.AfterFunc(ctx, func() { srv.Close() })
 	defer stop()
 	p.setListening(true)
 	defer p.setListening(false)
-	if err := srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) &&
+		!(ctx.Err() != nil && errors.Is(err, net.ErrClosed)) {
 		return err
 	}
 	return nil
@@ -76,16 +97,25 @@ func (p *AppProxy) setListening(on bool) {
 	p.listening = on
 }
 
-func (p *AppProxy) note(err error) {
+func (p *AppProxy) note(ctx context.Context, route appRoute, destination string, err error) {
+	if err != nil && ctx.Err() != nil {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.stats.LastUsed = time.Now()
 	if err != nil {
 		p.stats.Failed++
-		p.stats.LastError = err.Error()
+		p.stats.LastError = fmt.Sprintf("%s: %v", destination, err)
 		return
 	}
 	p.stats.Conns++
+	if route != appWorker {
+		p.stats.Direct++
+	}
+	if route == appLocal {
+		p.stats.Local++
+	}
 }
 
 func (p *AppProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -107,9 +137,11 @@ func (p *AppProxy) connect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "FI: непонятный адрес "+r.Host, http.StatusBadRequest)
 		return
 	}
-	upstream, err := p.open(r.Context(), host, port)
-	p.noteUnlessCanceled(r, err)
+	ctx := r.Context()
+	destination := net.JoinHostPort(host, portText)
+	upstream, route, err := p.open(ctx, host, port)
 	if err != nil {
+		p.note(ctx, route, destination, err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -119,10 +151,41 @@ func (p *AppProxy) connect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer client.Close()
+	stop := context.AfterFunc(ctx, func() { client.Close() })
+	defer stop()
 	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
-	relay(client, buf, upstream)
+	relay(client, buf, &appTunnel{
+		Conn: upstream,
+		firstResponse: func(err error) {
+			p.note(ctx, route, destination, err)
+		},
+	})
+}
+
+// appTunnel reports the first upstream read. A successful WebSocket upgrade
+// alone does not establish that the Worker can reach the destination.
+type appTunnel struct {
+	net.Conn
+	firstResponse func(error)
+}
+
+func (c *appTunnel) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if c.firstResponse != nil {
+		switch {
+		case n > 0:
+			c.firstResponse(nil)
+			c.firstResponse = nil
+		case err != nil:
+			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+				c.firstResponse(err)
+			}
+			c.firstResponse = nil
+		}
+	}
+	return n, err
 }
 
 // forward пересылает обычный запрос http:// — так ходят проверки обновлений и старые программы.
@@ -137,27 +200,36 @@ func (p *AppProxy) forward(w http.ResponseWriter, r *http.Request) {
 		}
 		port = n
 	}
-	upstream, err := p.open(r.Context(), host, port)
-	p.noteUnlessCanceled(r, err)
+	ctx := r.Context()
+	destination := net.JoinHostPort(host, strconv.Itoa(port))
+	upstream, route, err := p.open(ctx, host, port)
 	if err != nil {
+		p.note(ctx, route, destination, err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer upstream.Close()
+	stop := context.AfterFunc(ctx, func() { upstream.Close() })
+	defer stop()
 	for _, h := range []string{"Proxy-Connection", "Proxy-Authorization", "Proxy-Authenticate"} {
 		r.Header.Del(h)
 	}
 	r.Header.Set("Connection", "close")
 	r.Close = true
 	if err := r.Write(upstream); err != nil { // пишет запрос в виде «GET /путь» с заголовком Host
+		p.note(ctx, route, destination, err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
+	upstream.SetReadDeadline(time.Now().Add(30 * time.Second))
 	resp, err := http.ReadResponse(bufio.NewReader(upstream), r)
 	if err != nil {
+		p.note(ctx, route, destination, err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
+	upstream.SetReadDeadline(time.Time{})
+	p.note(ctx, route, destination, nil)
 	defer resp.Body.Close()
 	for name, values := range resp.Header {
 		for _, v := range values {
@@ -183,46 +255,34 @@ func (p *AppProxy) forward(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (p *AppProxy) noteUnlessCanceled(r *http.Request, err error) {
-	if err != nil && r.Context().Err() != nil {
-		return // программа сама закрыла соединение — это не сбой
-	}
-	p.note(err)
-}
-
 // open подключается к адресу: свой компьютер и домашняя сеть — напрямую (воркеру до них не
 // достать), всё остальное — через воркер. Сайт, который сам стоит за Cloudflare, воркер открыть
 // не может: к нему программа идёт напрямую, через обход, — иначе она бы просто не работала.
-func (p *AppProxy) open(ctx context.Context, host string, port int) (net.Conn, error) {
+func (p *AppProxy) open(ctx context.Context, host string, port int) (net.Conn, appRoute, error) {
 	if localTarget(host) {
 		d := net.Dialer{Timeout: dialTimeout}
-		return d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+		conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+		return conn, appLocal, err
 	}
 	if p.dial != nil {
-		return p.dial(ctx, host, port)
+		conn, err := p.dial(ctx, host, port)
+		return conn, appWorker, err
 	}
 	if p.Server == nil || p.Server.Worker == "" {
-		return nil, errNoWorker
+		return nil, appWorker, errNoWorker
 	}
-	if p.Server.WorkerCantReach(ctx, host) {
-		return p.direct(ctx, host, port)
+	if !p.Server.WorkerCantReach(ctx, host, port) {
+		conn, err := p.Server.dialWorkerTCP(ctx, host, port)
+		if !errors.Is(err, ErrBehindCloudflare) && !errors.Is(err, errWorkerRefused) {
+			return conn, appWorker, err
+		}
 	}
-	conn, err := p.Server.dialWorkerTCP(ctx, host, port)
-	if errors.Is(err, ErrBehindCloudflare) || errors.Is(err, errWorkerRefused) {
-		return p.direct(ctx, host, port)
+	if port == 443 && isDiscordMedia(host) && p.Media != nil {
+		conn, err := p.Media.dialDiscord(ctx, hostKey(host))
+		return conn, appDirect, err
 	}
-	return conn, err
-}
-
-// direct ведёт соединение программы мимо воркера и считает такие соединения.
-func (p *AppProxy) direct(ctx context.Context, host string, port int) (net.Conn, error) {
 	conn, err := p.Server.directTCP(ctx, host, port)
-	if err == nil {
-		p.mu.Lock()
-		p.stats.Direct++
-		p.mu.Unlock()
-	}
-	return conn, err
+	return conn, appDirect, err
 }
 
 // localTarget — адрес этого компьютера или домашней сети.

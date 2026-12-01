@@ -17,9 +17,12 @@ const quicFailsToDisable = 2
 
 // quicOnly — из всех целей не прошёл только QUIC.
 func quicOnly(results []probe.Result) bool {
+	if probe.ReferencesOffline(results) {
+		return false
+	}
 	quic := false
 	for _, r := range results {
-		if r.Status == probe.OK || r.Status == probe.Slow {
+		if r.Target.Group == probe.ReferenceGroup || r.Status == probe.OK || r.Status == probe.Slow {
 			continue
 		}
 		if r.Target.Kind != probe.KindQUIC {

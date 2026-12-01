@@ -33,6 +33,7 @@
   --r-lg: 12px;
   --r-md: 8px;
   --r-sm: 6px;
+  --ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
 }
 
 :root[data-theme="gray"] {
@@ -63,7 +64,7 @@
   --line-strong: #D4CEDA;
   --text: #16131A;
   --text-2: #5E5865;
-  --text-3: #8E8895;
+  --text-3: #756D7D;
   --violet: #6E3FD8;
   --violet-hover: #7B4EE3;
   --violet-pressed: #5E33C0;
@@ -258,6 +259,7 @@ h1, p { margin: 0; }
   align-items: center;
   justify-content: space-between;
   padding: 0 4px 0 14px;
+  border-bottom: 1px solid var(--line);
 }
 .brand { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
 .window-buttons { --wails-draggable: no-drag; display: flex; gap: 2px; }
@@ -275,9 +277,10 @@ main {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 4px 16px 16px;
+  padding: 10px 16px 16px;
   overflow-x: hidden;
   overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 main::-webkit-scrollbar { width: 8px; }
 main::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 4px; border: 2px solid var(--bg); }
@@ -287,7 +290,7 @@ main::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 4
 /* ─── Общие блоки ─── */
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-lg); overflow: hidden; }
 .stack { display: flex; flex-direction: column; gap: 8px; }
-.section-label { display: flex; justify-content: space-between; padding: 0 4px; font-size: 12px; font-weight: 600; color: var(--text-3); }
+.section-label { display: flex; justify-content: space-between; padding: 0 3px; font-size: 12px; font-weight: 600; color: var(--text-2); }
 .mono { font-family: var(--mono); font-size: 12px; color: var(--text); user-select: text; }
 .muted { color: var(--text-2); }
 .strong { font-size: 14px; font-weight: 500; }
@@ -299,22 +302,39 @@ main::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 4
 .empty { padding: 16px 14px; font-size: 12.5px; color: var(--text-2); }
 .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 
-.subheader { display: flex; align-items: center; gap: 4px; margin: 0 -8px; }
-.subheader h1 { flex: 1; font-size: 16px; font-weight: 600; letter-spacing: -0.005em; }
+.subheader {
+  position: sticky; top: 0; z-index: 2;
+  flex: none; display: flex; align-items: center; gap: 6px;
+  margin-inline: -16px; padding: 2px 16px 3px 10px;
+  background: var(--bg);
+}
+main:has(> .subheader) { scroll-padding-top: 40px; }
+main:has(> .footer) { scroll-padding-bottom: 48px; }
+.subheader h1 { flex: 1; font-size: 18px; font-weight: 650; letter-spacing: -0.012em; }
 
 /* ─── Главный статус ─── */
-.hero-panel { position: relative; flex: none; }
+.hero-panel { position: relative; flex: none; --hero-status: var(--text-3); }
+.hero-panel[data-state="ok"], .hero-panel[data-state="busy"] { --hero-status: var(--violet-text); }
+.hero-panel[data-state="warn"] { --hero-status: var(--amber-text); }
+.hero-panel[data-state="fail"] { --hero-status: var(--red-text); }
 .hero-panel::before {
   content: '';
-  position: absolute; left: -60px; top: -50px;
-  width: 240px; height: 170px;
+  position: absolute; left: -58px; top: -55px;
+  width: 220px; height: 158px;
   background: var(--glow);
   pointer-events: none;
 }
-.hero { position: relative; display: flex; align-items: center; gap: 14px; padding: 16px; }
-.hero svg { flex: none; }
+.hero { position: relative; display: flex; align-items: center; gap: 13px; padding: 15px; }
+.hero-mark { position: relative; flex: none; display: grid; place-items: center; }
+.hero-mark::after {
+  content: '';
+  position: absolute; right: -2px; bottom: -1px;
+  width: 12px; height: 12px;
+  border: 2px solid var(--panel); border-radius: 50%;
+  background: var(--hero-status);
+}
 .hero-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
-.hero-title { font-size: 17px; line-height: 22px; font-weight: 700; letter-spacing: -0.01em; }
+.hero-title { font-size: 18px; line-height: 22px; font-weight: 700; letter-spacing: -0.015em; }
 .hero-sub { font-size: 12.5px; line-height: 17px; color: var(--text-2); text-wrap: pretty; }
 /* Длинная ошибка не растягивает окно: видно четыре строки, целиком — во всплывающей подсказке. */
 .hero-sub, .field-error { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; overflow-wrap: anywhere; }
@@ -325,6 +345,12 @@ main::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 4
 .row { display: flex; align-items: center; gap: 12px; min-height: 58px; padding: 10px 12px; }
 .row + .row { border-top: 1px solid var(--line); }
 .row.site-row { min-height: 50px; padding: 8px 6px 8px 12px; }
+.service-stack { flex: none; gap: 6px; }
+.service-row { gap: 10px; min-height: 55px; padding: 8px 12px; }
+.service-row .tile { width: 34px; height: 34px; }
+.service-row[data-status="warn"] .tile { background: var(--amber-tint); color: var(--amber-text); }
+.service-row[data-status="fail"] .tile { background: var(--red-tint); color: var(--red-text); }
+.service-row[data-status="proxy"] .tile { background: var(--violet-tint); color: var(--violet-text); }
 .tile {
   width: 36px; height: 36px; flex: none;
   display: grid; place-items: center;
@@ -344,11 +370,23 @@ main::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 4
 
 .footer {
   margin-top: auto;
+  margin-inline: -16px;
+  margin-bottom: -16px;
+  position: sticky; bottom: -16px;
+  z-index: 2;
+  flex: none;
   display: flex; align-items: center; justify-content: space-between;
-  padding-top: 10px;
+  gap: 8px;
+  padding: 6px 12px 8px 16px;
   border-top: 1px solid var(--line);
+  background: var(--bg);
 }
-.footer .meta { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-3); }
+.footer .meta {
+  display: flex; align-items: center; gap: 6px;
+  min-width: 0; font-size: 12px; font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+}
+.footer .meta > svg, .footer-actions { flex: none; }
 .footer-actions { display: flex; gap: 2px; }
 
 /* ─── Метки ─── */
@@ -397,7 +435,7 @@ main::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 4
 .icon-btn:hover { background: var(--neutral-tint); color: var(--text); }
 .icon-btn:disabled { color: var(--text-3); background: transparent; }
 
-.btn:focus-visible, .icon-btn:focus-visible, .win-btn:focus-visible, .toggle:focus-visible, .seg button:focus-visible, .option:focus-visible {
+.btn:focus-visible, .icon-btn:focus-visible, .win-btn:focus-visible, .toggle:focus-visible, .seg button:focus-visible, .option:focus-visible, .chip:focus-visible {
   outline: 2px solid var(--violet-text);
   outline-offset: 2px;
 }
@@ -441,9 +479,9 @@ main::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 4
 }
 .input input::placeholder { font-family: var(--ui); color: var(--text-3); }
 
-.progress { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
-.progress > span { display: block; height: 100%; border-radius: 3px; background: var(--violet); transition: width 0.3s ease; }
-.progress-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: 13px; font-weight: 600; }
+.progress { height: 5px; border-radius: 3px; background: var(--line-strong); overflow: hidden; }
+.progress > span { display: block; height: 100%; border-radius: inherit; background: var(--violet); transform-origin: left center; }
+.progress-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
 
 /* ─── Экраны ─── */
 .onboarding { gap: 8px; padding-top: 12px; }
@@ -473,8 +511,13 @@ main::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 4
 .result-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .result-text { font-size: 12.5px; line-height: 18px; color: var(--text-2); text-wrap: pretty; }
 .result-meta { font-size: 12px; color: var(--text-3); }
-.notice { display: flex; align-items: center; gap: 10px; padding: 16px; color: var(--text-2); }
-.notice > svg { flex: none; }
+.notice { display: flex; align-items: flex-start; gap: 10px; padding: 13px 14px; color: var(--text-2); }
+.notice > svg { flex: none; margin-top: 2px; }
+.notice > span { min-width: 0; overflow-wrap: anywhere; }
+.notice .btn {
+  display: flex; width: max-content; max-width: 100%; min-height: 30px; height: auto;
+  margin-top: 8px; padding-block: 4px; white-space: normal; text-align: left;
+}
 .notice.warn { background: var(--amber-tint); color: var(--amber-text); }
 
 /* Панель с overflow: hidden во flex-колонке сжимается и обрезает содержимое — пусть лучше прокручивается окно. */
@@ -552,29 +595,36 @@ main > .panel { flex: none; }
    обновлении (новые цифры, ход подбора) экран выезжал бы снова — окно мигало. Поэтому задержки
    считаются от --since, времени с показа экрана (его ставит app.js): анимация продолжается с того
    места, где была, а уже законченная не повторяется. */
-.screen-enter > * { animation: rise 0.26s cubic-bezier(0.2, 0.7, 0.2, 1) both; animation-delay: calc(0s - var(--since, 0ms)); }
-.screen-enter > *:nth-child(2) { animation-delay: calc(0.03s - var(--since, 0ms)); }
-.screen-enter > *:nth-child(3) { animation-delay: calc(0.06s - var(--since, 0ms)); }
-.screen-enter > *:nth-child(4) { animation-delay: calc(0.09s - var(--since, 0ms)); }
-.screen-enter > *:nth-child(5) { animation-delay: calc(0.12s - var(--since, 0ms)); }
-.screen-enter > *:nth-child(n+6) { animation-delay: calc(0.15s - var(--since, 0ms)); }
-@keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+.screen-enter > :not(.footer) { animation: rise 0.19s var(--ease-out) both; animation-delay: calc(0s - var(--since, 0ms)); }
+.screen-enter > :nth-child(2) { animation-delay: calc(0.025s - var(--since, 0ms)); }
+.screen-enter > :nth-child(3) { animation-delay: calc(0.045s - var(--since, 0ms)); }
+.screen-enter > :nth-child(n+4) { animation-delay: calc(0.065s - var(--since, 0ms)); }
+@keyframes rise { from { opacity: 0; transform: translateY(5px); } }
 /* Итог проверки и строка сообщения выезжают, когда появились, а не при каждой перерисовке. */
 #app .appear { animation: rise 0.22s ease both; animation-delay: 0s; }
-.mark-anim { display: block; animation: pop 0.55s cubic-bezier(0.2, 1.4, 0.4, 1) both, float 4s ease-in-out infinite; animation-delay: calc(0s - var(--since, 0ms)), calc(0.6s - var(--since, 0ms)); }
-@keyframes pop { from { opacity: 0; transform: scale(0.6) rotate(-10deg); } }
-@keyframes float { 50% { transform: translateY(-4px); } }
-.hero-panel::before { animation: breathe 7s ease-in-out infinite; animation-delay: calc(0s - var(--since, 0ms)); }
-@keyframes breathe { 50% { opacity: 0.6; transform: scale(1.08); } }
-.progress > span { background-image: linear-gradient(90deg, transparent 20%, rgba(255, 255, 255, 0.28), transparent 80%); background-size: 200% 100%; animation: shimmer 1.6s linear infinite; animation-delay: calc(0s - var(--since, 0ms)); }
-@keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+.mark-anim { display: block; transform-origin: 26px center; animation: pop 0.26s var(--ease-out) both; animation-delay: calc(0s - var(--since, 0ms)); }
+@keyframes pop { from { opacity: 0; transform: scale(0.9); } }
+.badge.state-change { animation: status-settle 0.22s var(--ease-out) both; }
+@keyframes status-settle { from { opacity: 0.55; transform: translateY(2px); } }
+.hero-mark.state-change::after { animation: status-dot 0.28s var(--ease-out) both; }
+@keyframes status-dot { from { opacity: 0; transform: scale(0.6); } }
+.progress > .progress-change { animation: progress-fill 0.24s var(--ease-out) both; }
+@keyframes progress-fill {
+  from { transform: scaleX(var(--progress-from, 0)); }
+  to { transform: scaleX(1); }
+}
+.progress.indeterminate > span { animation: progress-pending 1.45s ease-in-out infinite; animation-delay: calc(0s - var(--since, 0ms)); }
+@keyframes progress-pending {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(360%); }
+}
 
 /* Анимации выключены в оформлении или в настройках Windows. */
 :root[data-motion="off"] *, :root[data-motion="off"] *::before, :root[data-motion="off"] *::after { animation: none !important; transition: none !important; }
 :root[data-motion="off"] .decor { display: none; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
-  .decor { display: none; }
+  :root[data-theme="anime"] .decor { display: none; }
 }
 
 /* ─── Экран «Оформление» ─── */
@@ -636,5 +686,5 @@ main > .panel { flex: none; }
 .app-row .btn { flex: none; }
 .quick { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; }
 .quick-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.quick-label { font-size: 12px; font-weight: 600; color: var(--text-3); margin-right: 2px; }
+.quick-label { font-size: 12px; font-weight: 600; color: var(--text-2); margin-right: 2px; }
 .chip.run { display: inline-flex; align-items: center; gap: 5px; }

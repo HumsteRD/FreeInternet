@@ -18,8 +18,6 @@ type Service struct {
 	Slow   int    `json:"slow"`
 	Total  int    `json:"total"`
 	Detail string `json:"detail,omitempty"`
-	// fixable — среди сбоев есть такой, что лечит стратегия (помехи DPI), а не блок по адресу или DNS.
-	fixable bool
 }
 
 const (
@@ -74,12 +72,7 @@ func siteTargets(sites []string) []probe.Target {
 }
 
 func summarize(results []probe.Result) []Service {
-	offline := false
-	for _, r := range results {
-		if r.Target.Group == "reference" && r.Status != probe.OK && r.Status != probe.Slow {
-			offline = true
-		}
-	}
+	offline := probe.ReferencesOffline(results)
 
 	services := make([]Service, 0, len(serviceGroups))
 	for _, def := range serviceGroups {
@@ -95,7 +88,6 @@ func summarize(results []probe.Result) []Service {
 			case probe.Slow:
 				s.Slow++
 			default:
-				s.fixable = s.fixable || strategyFixes(r.Status)
 				if s.Detail == "" {
 					// «Discord: gateway» под строкой Discord читается как «Gateway».
 					// Адреса своих сайтов оставляем как есть.
@@ -145,11 +137,13 @@ func failedTargets(results []probe.Result) []probe.Target {
 // не повторился, был случайным.
 func mergeRetry(first, again []probe.Result) []probe.Result {
 	merged := slices.Clone(first)
+	retried := make(map[probe.Target]probe.Result, len(again))
 	for _, r := range again {
-		for i := range merged {
-			if merged[i].Target == r.Target {
-				merged[i] = r
-			}
+		retried[r.Target] = r
+	}
+	for i := range merged {
+		if r, ok := retried[merged[i].Target]; ok {
+			merged[i] = r
 		}
 	}
 	return merged
@@ -188,33 +182,6 @@ var stateText = map[string]string{
 	StateEmpty:   "проверять нечего",
 }
 
-// broke — какой-то сервис работал при прошлой проверке и сейчас не работает, по любой причине.
-func broke(prev, cur []Service) bool {
-	was := make(map[string]string, len(prev))
-	for _, s := range prev {
-		was[s.ID] = s.State
-	}
-	return slices.ContainsFunc(cur, func(s Service) bool {
-		return was[s.ID] == StateOK && (s.State == StateFail || s.State == StatePartial)
-	})
-}
-
-// regressed — какой-то сервис работал при прошлой проверке и сломался сейчас так, что может
-// помочь другая стратегия. Недоступный по адресу сервер или подмена DNS подбором не лечатся:
-// переподбор тогда только зря прервал бы интернет.
-func regressed(prev, cur []Service) bool {
-	was := make(map[string]string, len(prev))
-	for _, s := range prev {
-		was[s.ID] = s.State
-	}
-	for _, s := range cur {
-		if was[s.ID] == StateOK && (s.State == StateFail || s.State == StatePartial) && s.fixable {
-			return true
-		}
-	}
-	return false
-}
-
 var statusText = map[probe.Status]string{
 	probe.OK:          "работает",
 	probe.DNSFail:     "адрес не найден",
@@ -228,6 +195,7 @@ var statusText = map[probe.Status]string{
 	probe.Slow:        "медленно",
 	probe.QUICFail:    "QUIC не проходит",
 	probe.UDPFail:     "звонки не проходят",
+	probe.HTTPError:   "CDN вернул ошибку или пустой ответ",
 	probe.HTTPBlocked: "сайт ограничивает доступ",
 	probe.IPBlocked:   "провайдер закрыл сервер по адресу — поможет раздел «Cloudflare» в настройках или VPN",
 	probe.Failed:      "ошибка соединения",
@@ -262,37 +230,33 @@ func strategyLabel(name string) string {
 	return name
 }
 
-// minorOnly — из сбоев, которые лечит стратегия, нет ни одного у важной цели (вес 2 и больше):
-// сломались только свои сайты, активности или обновления Discord. Подбор на минуту прерывает
-// весь интернет, поэтому ради такого сбоя он ждёт, не пройдёт ли тот сам.
-func minorOnly(results []probe.Result) bool {
-	minor := false
-	for _, r := range results {
-		if r.Status == probe.OK || r.Status == probe.Slow || !strategyFixes(r.Status) {
-			continue
-		}
-		if r.Target.Weight >= 2 {
-			return false
-		}
-		minor = true
+// recoveryTargets returns failures a strategy can address while the network is up.
+func recoveryTargets(results []probe.Result) []probe.Target {
+	if probe.ReferencesOffline(results) {
+		return nil
 	}
-	return minor
+	var targets []probe.Target
+	for _, r := range results {
+		if r.Target.Group != probe.ReferenceGroup && r.Target.Kind != probe.KindQUIC && strategyFixes(r.Status) {
+			targets = append(targets, r.Target)
+		}
+	}
+	return targets
 }
 
-// stillFixable — какой-то сервис всё ещё не работает так, что может помочь другая стратегия.
-func stillFixable(services []Service) bool {
-	return slices.ContainsFunc(services, func(s Service) bool {
-		return (s.State == StateFail || s.State == StatePartial) && s.fixable
-	})
-}
-
-// takeMinorPending — был ли отложен подбор из-за второстепенного сбоя; флаг сбрасывается.
-func (d *Daemon) takeMinorPending() bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	pending := d.minorPending
-	d.minorPending = false
-	return pending
+// confirmedFailures requires the same target to fail in both checks.
+func confirmedFailures(first, second []probe.Target) []probe.Target {
+	seen := make(map[probe.Target]bool, len(first))
+	for _, target := range first {
+		seen[target] = true
+	}
+	var confirmed []probe.Target
+	for _, target := range second {
+		if seen[target] {
+			confirmed = append(confirmed, target)
+		}
+	}
+	return confirmed
 }
 
 // strategyFixes — такой сбой бывает от помех DPI, и другая стратегия может его исправить.

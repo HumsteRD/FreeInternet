@@ -106,17 +106,51 @@ func TestPageOK(t *testing.T) {
 	}
 }
 
+func TestImageResponse(t *testing.T) {
+	for _, tt := range []struct {
+		name, contentType, body string
+		code                    int
+		want                    Status
+	}{
+		{"image", "image/png", "image bytes", http.StatusOK, OK},
+		{"empty", "image/png", "", http.StatusOK, HTTPError},
+		{"missing", "image/png", "", http.StatusNotFound, HTTPError},
+		{"HTML challenge", "text/html", "<html>verify</html>", http.StatusOK, HTTPError},
+		{"blocked", "text/plain", "blocked", http.StatusUnavailableForLegalReasons, HTTPBlocked},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const imagePath = "/embed/avatars/0.png"
+			srv, pool := tlsServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != imagePath {
+					t.Errorf("got %s %s, want GET %s", r.Method, r.URL.Path, imagePath)
+				}
+				w.Header().Set("Content-Type", tt.contentType)
+				w.WriteHeader(tt.code)
+				io.WriteString(w, tt.body)
+			})
+			p := testProber(t, srv.Listener.Addr().String(), pool)
+			got := p.Check(t.Context(), Target{Kind: KindImage, Host: "example.com", Path: imagePath})
+			if got.Status != tt.want || got.HTTPCode != tt.code {
+				t.Fatalf("got %s (HTTP %d), want %s (HTTP %d): %s", got.Status, got.HTTPCode, tt.want, tt.code, got.Detail)
+			}
+		})
+	}
+}
+
 func TestPageFreeze16K(t *testing.T) {
 	srv, pool := tlsServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(300<<10))
+		w.Header().Set("Content-Type", "image/png")
 		w.Write(make([]byte, 16<<10))
 		w.(http.Flusher).Flush()
 		hang(t, r) // остальное «застряло» у DPI
 	})
 	p := testProber(t, srv.Listener.Addr().String(), pool)
 
-	if r := check(t, p, KindPage); r.Status != Freeze16K {
-		t.Fatalf("status=%s detail=%s, want %s", r.Status, r.Detail, Freeze16K)
+	for _, kind := range []Kind{KindPage, KindImage} {
+		if r := check(t, p, kind); r.Status != Freeze16K {
+			t.Errorf("%s: status=%s detail=%s, want %s", kind, r.Status, r.Detail, Freeze16K)
+		}
 	}
 }
 

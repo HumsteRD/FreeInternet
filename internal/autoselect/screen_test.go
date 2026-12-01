@@ -19,9 +19,13 @@ func TestScreenTargets(t *testing.T) {
 		{Target: gone, Status: probe.DNSFail},
 		{Target: dpi, Status: probe.TLSReset},
 	})
-	got := screenTargets([]probe.Target{yt, closed, gone, dpi}, baseline)
+	got := screenTargets([]probe.Target{yt, closed, gone, dpi}, baseline, nil)
 	if len(got) != 2 || got[0] != yt || got[1] != dpi {
 		t.Fatalf("в отборе должны остаться только цели, которые может открыть стратегия: %+v", got)
+	}
+	got = screenTargets([]probe.Target{yt, closed, gone, dpi}, baseline, targetSet([]probe.Target{closed}))
+	if len(got) != 3 || got[1] != closed {
+		t.Fatalf("screening dropped the confirmed repair target: %+v", got)
 	}
 }
 

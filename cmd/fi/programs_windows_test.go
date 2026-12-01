@@ -5,8 +5,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"golang.org/x/sys/windows"
 )
 
 // helperOut — куда запущенная тестом «программа» пишет, что она получила. Задан — значит, это
@@ -20,20 +18,6 @@ func TestMain(m *testing.M) {
 		return
 	}
 	os.Exit(m.Run())
-}
-
-// shortPath — путь в коротком виде 8.3; тот же путь, если короткие имена на диске выключены.
-func shortPath(p string) string {
-	from, err := windows.UTF16PtrFromString(p)
-	if err != nil {
-		return p
-	}
-	buf := make([]uint16, windows.MAX_LONG_PATH)
-	n, err := windows.GetShortPathName(from, &buf[0], uint32(len(buf)))
-	if err != nil || n == 0 || int(n) > len(buf) {
-		return p
-	}
-	return windows.UTF16ToString(buf[:n])
 }
 
 // TestRunViaProxy запускает настоящую программу (сам тестовый файл) так, как это делает кнопка
@@ -83,7 +67,9 @@ func TestRunViaProxy(t *testing.T) {
 		}
 	}
 	start := time.Now()
-	closeCopies(others)
+	if err := closeCopies(exe, others); err != nil {
+		t.Fatal(err)
+	}
 	if n := len(runningCopies(exe)); n != 1 {
 		t.Fatalf("после закрытия работает копий: %d", n)
 	}

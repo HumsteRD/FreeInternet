@@ -73,6 +73,10 @@ func PAC(proxyAddr string, viaWorker []string, fallback string) string {
 		if !hostPattern.MatchString(d) {
 			continue
 		}
+		if isDiscordMedia(d) {
+			fmt.Fprintf(&b, "  if (host == %q) return \"PROXY %s; %s\";\n", d, proxyAddr, other)
+			continue
+		}
 		fmt.Fprintf(&b, "  if (host == %q || dnsDomainIs(host, %q)) return \"PROXY %s; %s\";\n", d, "."+d, proxyAddr, other)
 	}
 	fmt.Fprintf(&b, "  return %q;\n}\n", other)
@@ -114,7 +118,8 @@ func (p *WebProxy) ListenAndServe(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("адрес %s занят: %w", p.Addr, err)
 	}
-	srv := &http.Server{Handler: p, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Handler: p, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute,
+		BaseContext: func(net.Listener) context.Context { return ctx }}
 	stop := context.AfterFunc(ctx, func() { srv.Close() })
 	defer stop()
 	p.mu.Lock()
@@ -146,7 +151,9 @@ func (p *WebProxy) fallback() []string {
 }
 
 // pacSites — всё, что PAC отправляет через FI, кроме сайтов Telegram.
-func (p *WebProxy) pacSites() []string { return append(p.viaWorker(), p.fallback()...) }
+func (p *WebProxy) pacSites() []string {
+	return slices.Concat(p.viaWorker(), p.fallback(), discordMedia)
+}
 
 func (p *WebProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	isGet := r.Method == http.MethodGet && r.URL.Host == ""
@@ -169,7 +176,8 @@ func (p *WebProxy) connect(w http.ResponseWriter, r *http.Request) {
 	port, perr := strconv.Atoi(portText)
 	geo := err == nil && inDomains(host, p.viaWorker()) && !IsTelegramWeb(host)
 	silent := err == nil && !geo && inDomains(host, p.fallback())
-	if err != nil || perr != nil || port != 443 || !(IsTelegramWeb(host) || geo || silent) {
+	media := isDiscordMedia(host)
+	if err != nil || perr != nil || port != 443 || !(IsTelegramWeb(host) || geo || silent || media) {
 		// Чужие сайты сюда не попадают — их PAC отправляет мимо FI. Открытым прокси быть незачем.
 		http.Error(w, "FI: только сайты Telegram и сайты через воркер", http.StatusForbidden)
 		return
@@ -180,7 +188,9 @@ func (p *WebProxy) connect(w http.ResponseWriter, r *http.Request) {
 	}
 	var upstream net.Conn
 	switch {
-	case geo && p.cantUseWorker(r.Context(), host):
+	case media && (!geo || p.cantUseWorker(r.Context(), host, port)):
+		upstream, err = p.dialDiscord(r.Context(), hostKey(host))
+	case geo && p.cantUseWorker(r.Context(), host, port):
 		// Сайт стоит за Cloudflare, и воркер к нему не подключится: напрямую он хотя бы откроется
 		// так же, как без FI. Окно об этом говорит (Status.ViaWorkerBlocked).
 		dctx, cancel := context.WithTimeout(r.Context(), dialTimeout)
@@ -211,6 +221,8 @@ func (p *WebProxy) connect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer client.Close()
+	stop := context.AfterFunc(r.Context(), func() { client.Close() })
+	defer stop()
 	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
@@ -237,6 +249,8 @@ func (p *WebProxy) connectFallback(w http.ResponseWriter, r *http.Request, host 
 		return
 	}
 	defer client.Close()
+	stop := context.AfterFunc(r.Context(), func() { client.Close() })
+	defer stop()
 	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
@@ -555,11 +569,11 @@ func (p *WebProxy) dial(ctx context.Context, host string, port int) (net.Conn, e
 }
 
 // cantUseWorker — воркер до сайта не дотянется: сайт стоит за Cloudflare или не отвечает ему.
-func (p *WebProxy) cantUseWorker(ctx context.Context, host string) bool {
+func (p *WebProxy) cantUseWorker(ctx context.Context, host string, port int) bool {
 	if p.Server == nil || p.dialWorker != nil { // в тестах воркер подменён и открывает всё
 		return false
 	}
-	return p.Server.WorkerCantReach(ctx, host)
+	return p.Server.WorkerCantReach(ctx, host, port)
 }
 
 func (p *WebProxy) workerOnly(ctx context.Context, host string, port int) (net.Conn, error) {
@@ -662,7 +676,7 @@ func (s *Server) dialWorkerTCPWith(ctx context.Context, host string, port int, p
 	if s.workerLimited() {
 		return nil, s.limitError()
 	}
-	if err := s.cantReachError(host); err != nil {
+	if err := s.cantReachError(host, port); err != nil {
 		return nil, err
 	}
 	path := fmt.Sprintf("/?host=%s&port=%d", url.QueryEscape(host), port)
@@ -683,7 +697,7 @@ func (s *Server) dialWorkerTCPWith(ctx context.Context, host string, port int, p
 		if err == nil {
 			ws.raw, ws.onCut = true, s.noteCut
 			stream := newWSStream(ws)
-			stream.onRefused = func() error { return s.refused(host) }
+			stream.onRefused = func() error { return s.refused(host, port) }
 			return stream, nil
 		}
 		// Ответ самого воркера — приговор: через другой адрес Cloudflare он ответит то же.

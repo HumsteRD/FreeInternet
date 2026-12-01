@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 
@@ -59,17 +60,18 @@ func (d *Daemon) AddApp(path string) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if slices.ContainsFunc(d.cfg.Apps, func(a config.App) bool { return strings.EqualFold(a.Path, path) }) {
-		return nil // уже в списке
+	previous := d.cfg.Apps
+	if !slices.ContainsFunc(previous, func(a config.App) bool { return strings.EqualFold(a.Path, path) }) {
+		if len(previous) >= maxApps {
+			return fmt.Errorf("в списке уже %d программ — уберите лишние", maxApps)
+		}
+		d.cfg.Apps = append(previous, config.App{Path: path, Name: appName(path)})
+		if err := d.saveLocked(); err != nil {
+			d.cfg.Apps = previous
+			return err
+		}
+		d.log.Info("программа пойдёт через Cloudflare", "app", appName(path))
 	}
-	if len(d.cfg.Apps) >= maxApps {
-		return fmt.Errorf("в списке уже %d программ — уберите лишние", maxApps)
-	}
-	d.cfg.Apps = append(d.cfg.Apps, config.App{Path: path, Name: appName(path)})
-	if err := d.saveLocked(); err != nil {
-		return err
-	}
-	d.log.Info("программа пойдёт через Cloudflare", "app", appName(path))
 	if d.tg != nil && d.apps == nil {
 		d.appsDone = d.startProgramsLocked(d.tgCtx, d.tg)
 	}
@@ -80,41 +82,78 @@ func (d *Daemon) AddApp(path string) error {
 func (d *Daemon) RemoveApp(path string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	n := len(d.cfg.Apps)
-	d.cfg.Apps = slices.DeleteFunc(d.cfg.Apps, func(a config.App) bool { return strings.EqualFold(a.Path, path) })
-	if len(d.cfg.Apps) == n {
+	previous := d.cfg.Apps
+	index := slices.IndexFunc(previous, func(a config.App) bool { return strings.EqualFold(a.Path, path) })
+	if index < 0 {
 		return errors.New("такой программы нет в списке")
 	}
-	if len(d.cfg.Apps) == 0 && d.appsStop != nil {
-		// Программ не осталось — прокси для них незачем держать открытым.
-		d.appsStop()
-		d.apps, d.appsStop, d.appsDone = nil, nil, nil
+	d.cfg.Apps = slices.Delete(slices.Clone(previous), index, index+1)
+	if err := d.saveLocked(); err != nil {
+		d.cfg.Apps = previous
+		return err
 	}
-	return d.saveLocked()
+	if len(d.cfg.Apps) == 0 {
+		// Программ не осталось — прокси для них незачем держать открытым.
+		if d.appsStop != nil {
+			d.appsStop()
+		}
+		d.apps, d.appsStop, d.appsDone = nil, nil, nil
+		d.appsErr = ""
+	}
+	return nil
 }
 
 // startProgramsLocked запускает прокси программ рядом с прокси Telegram srv, если программы
 // есть и задан воркер. Возвращает канал, который закроется, когда прокси остановится.
 func (d *Daemon) startProgramsLocked(ctx context.Context, srv *tgproxy.Server) chan struct{} {
-	if len(d.cfg.Apps) == 0 || srv.Worker == "" || ctx == nil {
+	if len(d.cfg.Apps) == 0 || srv.Worker == "" || ctx == nil || ctx.Err() != nil {
+		return nil
+	}
+	// Reserve the port before exposing the proxy to another add/remove operation.
+	listener, err := net.Listen("tcp", programsAddr(d.cfg.Telegram.Port))
+	if err != nil {
+		message := fmt.Sprintf("прокси программ не запущен: %v", err)
+		if d.appsErr != message {
+			d.log.Error("прокси программ не запущен", "err", err)
+			d.appsErr = message
+		}
 		return nil
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	apps := &tgproxy.AppProxy{Addr: programsAddr(d.cfg.Telegram.Port), Server: srv}
-	d.apps, d.appsStop, d.appsErr = apps, cancel, ""
+	stop := func() {
+		cancel()
+		listener.Close()
+	}
+	media := d.web
+	if media == nil {
+		media = &tgproxy.WebProxy{Server: srv}
+	}
+	apps := &tgproxy.AppProxy{Server: srv, Media: media}
+	d.apps, d.appsStop, d.appsErr = apps, stop, ""
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if err := apps.ListenAndServe(ctx); err != nil {
+		defer stop()
+		if err := apps.Serve(ctx, listener); err != nil {
 			d.log.Error("прокси программ не запущен", "err", err)
 			d.mu.Lock()
 			if d.apps == apps {
+				d.apps, d.appsStop, d.appsDone = nil, nil, nil
 				d.appsErr = fmt.Sprintf("прокси программ не запущен: %v", err)
 			}
 			d.mu.Unlock()
 		}
 	}()
 	return done
+}
+
+// retryPrograms recovers a failed listener during the regular service check.
+func (d *Daemon) retryPrograms() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.tg != nil && d.apps == nil && d.appsErr != "" {
+		d.appsDone = d.startProgramsLocked(d.tgCtx, d.tg)
+	}
 }
 
 func (d *Daemon) programsStatusLocked() ProgramsStatus {
@@ -132,9 +171,8 @@ func (d *Daemon) programsStatusLocked() ProgramsStatus {
 	st.OldWorker = d.workerVer > 0 && d.workerVer < tgproxy.WorkerVersionCurrent
 	if d.apps != nil {
 		st.AppProxyStats = d.apps.Stats()
-		if st.Listening {
-			st.Proxy = programsAddr(d.cfg.Telegram.Port)
-		}
+		st.Listening = true // The listener has already bound the port.
+		st.Proxy = programsAddr(d.cfg.Telegram.Port)
 	}
 	return st
 }

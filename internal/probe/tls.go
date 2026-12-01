@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -84,7 +85,7 @@ func (p *Prober) checkTLS(ctx context.Context, t Target, r *Result) {
 
 	r.TLSVersion = tlsVersionName(conn.ConnectionState().Version)
 	switch t.Kind {
-	case KindPage:
+	case KindPage, KindImage:
 		p.fetchPage(conn, t, r)
 	case KindUpload:
 		p.upload(conn, t, r)
@@ -118,15 +119,52 @@ func (p *Prober) fetchPage(conn net.Conn, t Target, r *Result) {
 		r.fail(transferError(err, 0))
 		return
 	}
+	conn.SetWriteDeadline(time.Time{})
+	p.readPage(resp, t, r, func() { conn.SetReadDeadline(time.Now().Add(p.StallTimeout)) })
+}
+
+func (p *Prober) proxyImage(ctx context.Context, t Target, r *Result) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+t.Host+t.Path, nil)
+	if err != nil {
+		r.fail(err)
+		return
+	}
+	setBrowserHeaders(req)
+	resp, err := p.DiscordImages.Do(req)
+	if err != nil {
+		r.fail(err)
+		return
+	}
+	if resp.TLS != nil {
+		r.TLSVersion = tlsVersionName(resp.TLS.Version)
+	}
+	p.readPage(resp, t, r, nil)
+}
+
+func (p *Prober) readPage(resp *http.Response, t Target, r *Result, renewDeadline func()) {
 	defer resp.Body.Close()
 	r.HTTPCode = resp.StatusCode
-	conn.SetWriteDeadline(time.Time{})
+	if t.Kind == KindImage {
+		switch {
+		case resp.StatusCode == http.StatusUnavailableForLegalReasons:
+			r.Status = HTTPBlocked
+			return
+		case resp.StatusCode != http.StatusOK:
+			r.Status, r.Detail = HTTPError, fmt.Sprintf("CDN returned HTTP %d", resp.StatusCode)
+			return
+		case !strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "image/"):
+			r.Status, r.Detail = HTTPError, "CDN response has no image content type"
+			return
+		}
+	}
 
 	start := time.Now()
 	buf := make([]byte, 32<<10)
 	var readErr error
 	for r.Bytes < p.MaxBytes {
-		conn.SetReadDeadline(time.Now().Add(p.StallTimeout))
+		if renewDeadline != nil {
+			renewDeadline()
+		}
 		n, err := resp.Body.Read(buf)
 		r.Bytes += int64(n)
 		if err != nil {
@@ -144,6 +182,10 @@ func (p *Prober) fetchPage(conn net.Conn, t Target, r *Result) {
 	}
 	if resp.StatusCode == http.StatusUnavailableForLegalReasons {
 		r.Status = HTTPBlocked
+		return
+	}
+	if t.Kind == KindImage && r.Bytes == 0 {
+		r.Status, r.Detail = HTTPError, "CDN returned an empty image"
 		return
 	}
 	r.Status = OK

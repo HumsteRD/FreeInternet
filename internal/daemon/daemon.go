@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -44,7 +45,7 @@ const (
 	retryDelay        = 3 * time.Second  // пауза перед повторной проверкой упавших целей
 	confirmDelay      = 20 * time.Second // через сколько подтверждать поломку перед автоподбором
 	recheckOffline    = time.Minute      // когда нет связи, следующая проверка скорее обычной
-	quietAfterUseless = 20 * time.Minute // пауза автоподбора, если быстрый подбор не нашёл ничего лучше
+	quietAfterUseless = 20 * time.Minute // пауза, если автоподбор не восстановил сервис
 )
 
 // vpnPoll — как часто смотреть, не включился ли VPN: движок надо сразу убрать с адаптера VPN,
@@ -132,6 +133,7 @@ type Daemon struct {
 	cancelTask     context.CancelFunc
 	services       []Service
 	checkedAt      time.Time
+	checkedVPN     string
 	lastSelect     time.Time
 
 	tg       *tgproxy.Server
@@ -159,13 +161,11 @@ type Daemon struct {
 	pumpChecked   string    // для какого прокси, воркера и версии пересылка уже проверена
 	antiCheat     string    // запущенный античит: пока он есть, обход не перезапускается
 	game          gameWatch // проверки интернета, пока идёт игра с античитом
-	// minorPending — второстепенный сбой отложил подбор до следующей плановой проверки.
-	minorPending bool
-	lastResults  []probe.Result
-	dnsBroken    bool  // системный DNS не отвечает: браузер может не открывать сайты
-	quicFails    int   // проверок подряд, где не прошёл только QUIC
-	workerVer    int   // версия кода воркера; 0 — не знаем
-	workerKeyOK  *bool // в воркере код с ключом FI; nil — не проверяли
+	lastResults   []probe.Result
+	dnsBroken     bool  // системный DNS не отвечает: браузер может не открывать сайты
+	quicFails     int   // проверок подряд, где не прошёл только QUIC
+	workerVer     int   // версия кода воркера; 0 — не знаем
+	workerKeyOK   *bool // в воркере код с ключом FI; nil — не проверяли
 	// workerRetries — сколько раз подряд воркер не ответил при проверке версии.
 	workerRetries int
 
@@ -175,10 +175,11 @@ type Daemon struct {
 	latestChecked time.Time
 	updateErr     string
 
-	vpn        string    // VPN-адаптер, через который шёл интернет при последней проверке
-	tgRoute    string    // каким путём прокси Telegram дошёл до Telegram при последней проверке
-	selectNote string    // для окна: почему подбор прерван или почему стратегия сменилась сама
-	quietUntil time.Time // до этого времени автоподбор не запускается: прошлый ничего не нашёл
+	vpn                 string         // VPN-адаптер, через который шёл интернет при последней проверке
+	tgRoute             string         // каким путём прокси Telegram дошёл до Telegram при последней проверке
+	selectNote          string         // для окна: почему подбор прерван или почему стратегия сменилась сама
+	quietUntil          time.Time      // до этого времени автоподбор не запускается: прошлый ничего не нашёл
+	fullRecoveryTargets []probe.Target // Retry these failures with all strategies after a quick attempt.
 
 	ytNode     cachedNode // видеосервер YouTube этой сети (кэш провайдера)
 	ytFallback cachedNode // запасной видеосервер Google: с него идут свежие и редкие ролики
@@ -263,6 +264,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.stopEngine()
 			return nil
 		case <-timer.C:
+			d.retryPrograms()
 			soon := d.periodicCheck(ctx)
 			d.maybeAutoUpdate(ctx)
 			d.maybeAppUpdate(ctx)
@@ -320,6 +322,10 @@ func (d *Daemon) Status() Status {
 		st.Task = &task
 	}
 	st.Telegram = d.telegramStatusLocked(vpn)
+	if d.checkedVPN != vpn {
+		st.Services, st.CheckedAt = nil, time.Time{}
+		st.DNSProblem, st.YouTubeBlocked = false, false
+	}
 	if d.tg != nil {
 		st.ViaWorkerBlocked = d.tg.KnownBehindCloudflare(d.cfg.ViaWorker)
 	}
@@ -599,6 +605,10 @@ func (d *Daemon) networkChanged(vpn string) {
 	d.noteVPN(vpn)
 	d.mu.Lock()
 	tg, web := d.tg, d.web
+	d.fullRecoveryTargets = nil
+	d.lastResults = nil
+	d.services, d.checkedAt = nil, time.Time{}
+	d.ytNode, d.ytFallback = cachedNode{}, cachedNode{}
 	d.mu.Unlock()
 	if tg != nil {
 		tg.NetworkChanged()
@@ -827,6 +837,14 @@ func (d *Daemon) check(ctx context.Context) ([]Service, error) {
 	d.mu.Lock()
 	srv := d.tg
 	viaWorker := d.cfg.YouTubeViaWorker && srv != nil && srv.Worker != ""
+	monitor := *d.prober
+	if d.sitesPACLocked(vpn) != "" {
+		endpoint := &url.URL{Scheme: "http", Host: miniAppsAddr(d.cfg.Telegram.Port)}
+		transport := &http.Transport{Proxy: http.ProxyURL(endpoint), TLSHandshakeTimeout: monitor.ConnectTimeout}
+		defer transport.CloseIdleConnections()
+		monitor.DiscordImages = &http.Client{Transport: transport, Timeout: 2*monitor.ConnectTimeout + monitor.StallTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	}
 	targets := probe.WithYouTubeFallback(probe.WithYouTubeNode(checkTargets(d.cfg.MainSites(), srv != nil), node), fallback)
 	if d.cfg.BrowserQUICOff {
 		targets = dropQUIC(targets)
@@ -842,13 +860,13 @@ func (d *Daemon) check(ctx context.Context) ([]Service, error) {
 			tgResult = d.telegramResult(ctx, srv)
 		}()
 	}
-	results := d.prober.Run(ctx, targets)
+	results := monitor.Run(ctx, targets)
 	// Сбои бывают случайными: упавшие цели через несколько секунд проверяются ещё раз,
 	// и в окне остаётся второй результат.
 	if failed := failedTargets(results); len(failed) > 0 && ctx.Err() == nil {
 		select {
 		case <-time.After(retryDelay):
-			results = mergeRetry(results, d.prober.Run(ctx, failed))
+			results = mergeRetry(results, monitor.Run(ctx, failed))
 		case <-ctx.Done():
 		}
 	}
@@ -864,6 +882,9 @@ func (d *Daemon) check(ctx context.Context) ([]Service, error) {
 	}
 	services := summarize(results)
 
+	if diag.InternetVPN() != vpn {
+		return nil, context.Canceled
+	}
 	d.noteVPN(vpn)
 	if vpn == "" { // через VPN DNS отвечает VPN-клиент — о роутере судить нельзя
 		d.noteDNS(results)
@@ -871,7 +892,7 @@ func (d *Daemon) check(ctx context.Context) ([]Service, error) {
 	d.mu.Lock()
 	d.lastResults = results
 	prev := d.services
-	d.services, d.checkedAt = services, time.Now()
+	d.services, d.checkedAt, d.checkedVPN = services, time.Now(), vpn
 	d.mu.Unlock()
 	for _, line := range changes(prev, services) {
 		d.log.Info("сервис", "state", line)
@@ -1020,9 +1041,8 @@ func (d *Daemon) periodicCheck(ctx context.Context) (soon bool) {
 	}
 
 	d.mu.Lock()
-	prev := d.services
+	prev := d.lastResults
 	autoFix := d.cfg.AutoFix && d.proc != nil
-	paused := time.Since(d.lastSelect) < autoSelectPause || time.Now().Before(d.quietUntil)
 	d.mu.Unlock()
 
 	services, err := d.Check(ctx)
@@ -1032,62 +1052,71 @@ func (d *Daemon) periodicCheck(ctx context.Context) (soon bool) {
 		}
 		return false
 	}
-	quicOnlyNow := d.noteQUIC(d.results()) // считает проверки подряд, где не прошёл только QUIC
-	switch {
-	case offline(services):
-		// Не открывается даже контрольный сайт. Интернет мог пропасть, а могла сломать его
-		// сама стратегия — тогда ждать бесполезно, и часовая пауза автоподбора не действует.
+	results := d.results()
+	quicOnlyNow := d.noteQUIC(results)
+	if offline(services) {
 		if autoFix {
 			d.fixBrokenInternet(ctx)
 		}
 		return true
-	case !broke(prev, services):
-		// Второстепенная поломка, отложенная прошлой проверкой, держится и сейчас — подбираем.
-		if d.takeMinorPending() && autoFix && !paused && stillFixable(services) {
-			d.log.Info("второстепенный сбой не прошёл к следующей проверке — подбираю стратегию заново")
-			if err := d.startSelect(true); err != nil {
-				d.log.Warn("подбор не запущен", "err", err)
-			}
-		}
-		return false
 	}
-	// Сначала убеждаемся, что поломка не случайная: окно уведомляет только о подтверждённой,
-	// а подбор на минуту прерывает интернет.
-	d.log.Info("похоже, сервис перестал работать — перепроверю", "через", confirmDelay, "только_quic", quicOnlyNow)
-	if !d.sleep(ctx, confirmDelay) {
-		return false
-	}
-	services, err = d.Check(ctx)
-	switch {
-	case err != nil:
-		return false
-	case d.noteQUIC(d.results()):
-		// Не проходит только QUIC: подбор его не лечит, а связь рвёт. FI выключил QUIC в браузерах
-		// (если это ему разрешено) — YouTube пойдёт по TCP.
-		return false
-	case !broke(prev, services):
-		d.log.Info("сбой был временным")
-		return false
-	case !autoFix || paused || !regressed(prev, services):
-		return false
-	case minorOnly(d.results()):
+	if quicOnlyNow {
 		d.mu.Lock()
-		d.minorPending = true
+		pending := d.cfg.QUICAuto && !d.cfg.BrowserQUICOff
 		d.mu.Unlock()
-		d.log.Info("сломалось второстепенное — подберу стратегию, если не пройдёт к следующей проверке")
+		return pending
+	}
+	if !d.canAutoRecover() {
 		return false
 	}
-	d.log.Info("сервис перестал работать — подбираю стратегию заново")
-	if err := d.startSelect(true); err != nil {
+
+	failed := recoveryTargets(results)
+	confirmed := confirmedFailures(recoveryTargets(prev), failed)
+	if len(confirmed) == 0 {
+		// Secondary targets wait for the next regular check. Confirm a primary failure sooner.
+		primary := slices.DeleteFunc(failed, func(t probe.Target) bool { return t.Weight < 2 })
+		if len(primary) == 0 {
+			return false
+		}
+		d.log.Info("подтверждаю сбой сервиса", "через", confirmDelay)
+		if !d.sleep(ctx, confirmDelay) {
+			return false
+		}
+		services, err = d.Check(ctx)
+		if err != nil {
+			return false
+		}
+		results = d.results()
+		d.noteQUIC(results)
+		if offline(services) {
+			return true
+		}
+		confirmed = confirmedFailures(primary, recoveryTargets(results))
+	}
+	if len(confirmed) == 0 || ctx.Err() != nil || !d.canAutoRecover() {
+		return false
+	}
+	d.mu.Lock()
+	quick := len(confirmedFailures(d.fullRecoveryTargets, confirmed)) == 0
+	d.mu.Unlock()
+	d.log.Info("сбой сервиса подтвердился — подбираю стратегию", "targets", probe.Hosts(confirmed))
+	if err := d.startSelect(quick, &autoselect.Recovery{Targets: confirmed, Previous: results}); err != nil {
 		d.log.Warn("подбор не запущен", "err", err)
 	}
 	return false
 }
 
+func (d *Daemon) canAutoRecover() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.cfg.AutoFix && d.proc != nil && d.task == nil && time.Since(d.lastSelect) >= autoSelectPause &&
+		!time.Now().Before(d.quietUntil)
+}
+
 // fixBrokenInternet выясняет, не стратегия ли ломает интернет: выключает обход и проверяет
 // контрольный сайт. Открылся без обхода — стратегия негодная, и подбор начинается заново.
 func (d *Daemon) fixBrokenInternet(ctx context.Context) {
-	d.log.Info("нет связи даже с контрольным сайтом — перепроверю через минуту")
+	d.log.Info("контрольные сайты не отвечают — перепроверю", "через", confirmDelay)
 	if !d.sleep(ctx, confirmDelay) {
 		return
 	}
@@ -1096,9 +1125,9 @@ func (d *Daemon) fixBrokenInternet(ctx context.Context) {
 		return
 	}
 	d.mu.Lock()
-	vpn, strategy, running := d.vpn, d.cfg.Strategy, d.proc != nil
+	vpn, strategy, running := d.vpn, d.cfg.Strategy, d.cfg.AutoFix && d.proc != nil && d.task == nil
 	d.mu.Unlock()
-	if vpn != "" || !running {
+	if vpn != "" || !running || restartAllowed() != nil {
 		return
 	}
 
@@ -1114,7 +1143,7 @@ func (d *Daemon) fixBrokenInternet(ctx context.Context) {
 	d.mu.Lock()
 	d.cfg.Ranking = slices.DeleteFunc(d.cfg.Ranking, func(s string) bool { return s == strategy })
 	d.mu.Unlock()
-	if err := d.startSelect(false); err != nil {
+	if err := d.startSelect(false, nil); err != nil {
 		d.log.Warn("подбор не запущен", "err", err)
 		d.startEngine()
 		return
@@ -1124,17 +1153,9 @@ func (d *Daemon) fixBrokenInternet(ctx context.Context) {
 	d.mu.Unlock()
 }
 
-// referenceOK — открывается ли контрольный сайт прямо сейчас.
+// referenceOK checks whether either control responds.
 func (d *Daemon) referenceOK(ctx context.Context) bool {
-	for _, t := range probe.DefaultTargets() {
-		if t.Group != autoselect.ReferenceGroup {
-			continue
-		}
-		if r := d.prober.Check(ctx, t); r.Status != probe.OK && r.Status != probe.Slow {
-			return false
-		}
-	}
-	return true
+	return !probe.ReferencesOffline(d.prober.Run(ctx, probe.ReferenceTargets()))
 }
 
 // sleep ждёт d или отмены ctx; false — отменено.
@@ -1148,7 +1169,7 @@ func (d *Daemon) sleep(ctx context.Context, wait time.Duration) bool {
 }
 
 // StartAutoSelect запускает полный подбор стратегии в фоне; ход виден в Status().Task.
-func (d *Daemon) StartAutoSelect() error { return d.startSelect(false) }
+func (d *Daemon) StartAutoSelect() error { return d.startSelect(false, nil) }
 
 // selectFinalists — сколько лидеров отбора проверять полностью при полном подборе.
 const selectFinalists = 4
@@ -1156,7 +1177,7 @@ const selectFinalists = 4
 // startSelect запускает подбор. Быстрый (quick) проверяет только текущую стратегию и лидеров
 // прошлого полного подбора — интернет прерывается на минуту, а не на несколько. Если лидеров
 // не запомнено, подбор полный.
-func (d *Daemon) startSelect(quick bool) error {
+func (d *Daemon) startSelect(quick bool, recovery *autoselect.Recovery) error {
 	// Через VPN все стратегии выглядят рабочими: подбор выбрал бы наугад и мог оставить такую,
 	// что без VPN ломает весь интернет.
 	if vpn := diag.InternetVPN(); vpn != "" {
@@ -1211,6 +1232,9 @@ func (d *Daemon) startSelect(quick bool) error {
 			}
 		},
 	}
+	if recovery != nil {
+		opts.RecoveryTargets = recovery.Targets
+	}
 	d.task.Total = len(strategies) + 1
 	d.selectNote = ""
 	d.cancelTask = cancel
@@ -1226,16 +1250,16 @@ func (d *Daemon) startSelect(quick bool) error {
 		// Стратегии проверяются по очереди, каждая со своим движком: текущий мешал бы.
 		d.stopEngine()
 		if others, err := engine.Conflicts(); err == nil && len(others) > 0 {
-			d.finishAutoSelect(ctx, nil, fmt.Errorf("работает другой обход (%s)", strings.Join(others, ", ")), quick, current)
+			d.finishAutoSelect(ctx, nil, fmt.Errorf("работает другой обход (%s)", strings.Join(others, ", ")), quick, current, recovery)
 			return
 		}
 		runs, err := autoselect.Run(ctx, opts, strategies)
-		d.finishAutoSelect(ctx, runs, err, quick, current)
+		d.finishAutoSelect(ctx, runs, err, quick, current, recovery)
 	}()
 	return nil
 }
 
-func (d *Daemon) finishAutoSelect(ctx context.Context, runs []selector.Run, err error, quick bool, current string) {
+func (d *Daemon) finishAutoSelect(ctx context.Context, runs []selector.Run, err error, quick bool, current string, recovery *autoselect.Recovery) {
 	d.mu.Lock()
 	switch {
 	case err != nil:
@@ -1244,24 +1268,34 @@ func (d *Daemon) finishAutoSelect(ctx context.Context, runs []selector.Run, err 
 	case ctx.Err() != nil:
 		d.log.Info("подбор отменён")
 	default:
-		choice, ok := autoselect.Pick(runs)
+		var choice autoselect.Choice
+		var ok bool
+		if recovery == nil {
+			choice, ok = autoselect.Pick(runs)
+		} else {
+			choice, ok = autoselect.PickRecovery(runs, current, *recovery)
+			d.fullRecoveryTargets = nil
+			if quick && !ok {
+				d.fullRecoveryTargets = slices.Clone(recovery.Targets)
+			}
+		}
 		if len(choice.Broken) > 0 {
 			d.log.Info("стратегии ломают интернет — не выбираются", "strategies", strings.Join(choice.Broken, ", "))
 			d.cfg.Ranking = slices.DeleteFunc(d.cfg.Ranking, func(s string) bool { return slices.Contains(choice.Broken, s) })
 		}
 		switch {
+		case recovery != nil && !ok:
+			d.selectNote = "Подбор не нашёл стратегию, которая восстановила бы проблемные сервисы. FI оставил текущую."
+			if quick {
+				d.selectNote += " Если сбой повторится после паузы, FI проверит весь набор."
+			}
+			d.log.Info("автоподбор не смог восстановить подтверждённый сбой", "strategy", current)
+			d.quietUntil = time.Now().Add(quietAfterUseless)
 		case !ok:
 			d.engineErr = "ни одна стратегия не запустилась"
-		case quick && choice.Best.Strategy == current:
-			d.log.Info("быстрый подбор: лучше текущей стратегии не нашлось", "strategy", current)
-			// Раз стратегии не помогают, сбой не в DPI: следующий автоподбор снова ничего бы не дал.
-			d.quietUntil = time.Now().Add(quietAfterUseless)
-			if err := d.saveLocked(); err != nil {
-				d.log.Error("настройки не сохранены", "err", err)
-			}
 		default:
 			d.cfg.Strategy = choice.Best.Strategy
-			if !quick { // лидеров запоминает только полный подбор: быстрый видел не все стратегии
+			if !quick && recovery == nil { // Keep the general ranking after a targeted repair.
 				d.cfg.Ranking = choice.Ranking
 			}
 			score, maxScore, _ := choice.Best.Total()

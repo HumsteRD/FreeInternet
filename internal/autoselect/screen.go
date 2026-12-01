@@ -26,7 +26,7 @@ func screenProber(p *probe.Prober) *probe.Prober {
 
 // screenTargets — цели отбора: всё, кроме того, что в прогоне без обхода не открылось
 // по причине, которую стратегия не исправит.
-func screenTargets(targets []probe.Target, baseline selector.Run) []probe.Target {
+func screenTargets(targets []probe.Target, baseline selector.Run, affected map[probe.Target]bool) []probe.Target {
 	dead := map[probe.Target]bool{}
 	for _, r := range baseline.Results {
 		switch r.Status {
@@ -34,18 +34,24 @@ func screenTargets(targets []probe.Target, baseline selector.Run) []probe.Target
 			dead[r.Target] = true
 		}
 	}
-	return slices.DeleteFunc(slices.Clone(targets), func(t probe.Target) bool { return dead[t] })
+	return slices.DeleteFunc(slices.Clone(targets), func(t probe.Target) bool {
+		return dead[t] && !affected[t]
+	})
 }
 
 // screen прогоняет отбор и возвращает лидеров — в порядке оценки, лучший первый.
 func screen(ctx context.Context, o Options, exe string, vars strategy.Vars, strategies []strategy.Strategy, baseline selector.Run, total int) []strategy.Strategy {
 	short := o
 	short.Prober = screenProber(o.Prober)
-	short.Targets = screenTargets(o.Targets, baseline)
+	affected := targetSet(o.RecoveryTargets)
+	short.Targets = screenTargets(o.Targets, baseline, affected)
 	type scored struct {
-		s   strategy.Strategy
-		run selector.Run
+		s         strategy.Strategy
+		run       selector.Run
+		safe      bool
+		recovered int
 	}
+	references := reachableReferences(baseline.Results)
 	var runs []scored
 	for i, s := range strategies {
 		if ctx.Err() != nil {
@@ -55,10 +61,18 @@ func screen(ctx context.Context, o Options, exe string, vars strategy.Vars, stra
 		run := measure(ctx, short, exe, s.Name, s.Expand(vars))
 		o.done(i+1, total, run)
 		if run.Error == "" {
-			runs = append(runs, scored{s, run})
+			runs = append(runs, scored{
+				s: s, run: run, safe: preservesReferences(run, references), recovered: weightedReach(run.Results, affected),
+			})
 		}
 	}
 	sort.SliceStable(runs, func(i, j int) bool {
+		if runs[i].safe != runs[j].safe {
+			return runs[i].safe
+		}
+		if runs[i].recovered != runs[j].recovered {
+			return runs[i].recovered > runs[j].recovered
+		}
 		a, _, ta := runs[i].run.Total()
 		b, _, tb := runs[j].run.Total()
 		if a != b {
