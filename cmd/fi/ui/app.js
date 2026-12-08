@@ -97,6 +97,7 @@ const state = {
   autostart: null, // запуск окна вместе с Windows; null — ещё не узнали
   copied: false, // ссылка прокси Telegram только что скопирована
   worker: null, // домен Cloudflare Worker, пока его правят в поле; null — показываем сохранённый
+  workerBackup: '',
   viaWorker: null, // сайт в поле «Сайты через воркер», пока его вводят
   viaWorkerError: '', // почему сайт не добавлен: показывается под полем
   tgClients: null, // клиенты Telegram на компьютере (Telegram, AyuGram…); null — ещё не искали
@@ -121,6 +122,9 @@ const THEMES = [
   ['neon', 'Неон', ['#070812', '#0D1020', '#00D9F5']],
   ['forest', 'Лес', ['#0C1410', '#121D17', '#3FB66B']],
   ['ocean', 'Океан', ['#08111C', '#0E1A28', '#2F8CF0']],
+  ['ember', 'Медь', ['#1B1010', '#271818', '#F18B68']],
+  ['arctic', 'Иней', ['#131C25', '#1B2935', '#95CCE8']],
+  ['sand', 'Песок', ['#F4EDE1', '#FFF9EF', '#8E4B30']],
 ];
 const ACCENTS = ['#7C4FE0', '#FF5FA8', '#E5484D', '#F59E0B', '#3FB66B', '#00D9F5', '#2F8CF0', '#FFFFFF'];
 const FONTS = [
@@ -134,7 +138,7 @@ const FONTS = [
 ];
 const RADII = [['sharp', 'Острые'], ['', 'Обычные'], ['round', 'Круглые']];
 const SCALES = [[90, 'Мельче'], [0, 'Обычный'], [110, 'Крупнее'], [120, 'Ещё крупнее']];
-const DEFAULT_LOOK = { theme: 'dark', accent: '', font: '', radius: '', scale: 0, motion: true };
+const DEFAULT_LOOK = { theme: 'dark', accent: '', font: '', radius: '', scale: 0, motion: true, all_notices: false };
 
 function readLook() {
   try {
@@ -177,7 +181,7 @@ function applyLook(look) {
     else delete root.dataset[key];
   }
   root.dataset.motion = next.motion ? 'on' : 'off';
-  const vars = accentVars(next.accent || '#000000', next.theme === 'light');
+  const vars = accentVars(next.accent || '#000000', next.theme === 'light' || next.theme === 'sand');
   for (const name of Object.keys(vars)) {
     if (next.accent) root.style.setProperty(name, vars[name]);
     else root.style.removeProperty(name);
@@ -331,7 +335,8 @@ function baseLine(base = {}) {
   if (base.error) return base.error;
   let text = base.version ? `Flowseal ${base.version}` : 'Версия неизвестна';
   if (base.update_available && base.latest) text += ` · доступна ${base.latest}`;
-  else if (base.checked_at) text += ' · последняя версия';
+  else if (base.checked_at && !base.upstream) text += ' · последняя версия';
+  if (base.upstream) text += ` · ${base.upstream} требует новое ядро`;
   return text;
 }
 
@@ -898,11 +903,14 @@ function tgClientButtons(full = false) {
 function settingsView(st) {
   const selecting = st.task?.kind === 'select';
   const tg = st.telegram ?? {};
-  const modes = [['off', 'Выкл'], ['games', 'Игры'], ['all', 'Все порты']];
+  const modes = [['off', 'Выкл'], ['match', 'Матч'], ['games', 'Игры'], ['all', 'Все порты']];
   if (st.game_mode === 'tcp' || st.game_mode === 'udp') modes.push([st.game_mode, st.game_mode.toUpperCase()]);
   const gameSub =
     {
       off: 'Игровой трафик обход не трогает',
+      match: st.active_match
+        ? `${esc(st.active_match)} · фоновые проверки и обновления отложены`
+        : 'Во время игры откладывает фоновые проверки, обновления и плановые перезапуски FI. Игровые порты остаются на обычном маршруте.',
       games: 'Только порты выбранных игр',
       all: 'Все порты 1024–65535 — больше нагрузка на процессор',
       tcp: 'Все порты TCP 1024–65535',
@@ -984,6 +992,10 @@ function settingsView(st) {
             </select>
             <button class="btn sm" data-action="select" ${st.task || st.vpn ? 'disabled' : ''} title="${st.vpn ? 'Выключите VPN: через него подбор выбрал бы наугад' : ''}">Подобрать</button>
           </div>
+        </div>
+        <div class="settings-row">
+          <span class="row-text"><span class="row-title-sm">Подробные уведомления</span><span class="row-sub wrap">Обновления, восстановление связи и предупреждения Worker. Подтверждённые сбои и исчерпание лимита видны в любом режиме.</span></span>
+          <button class="toggle ${state.look.all_notices ? 'on' : ''}" role="switch" aria-checked="${state.look.all_notices}" aria-label="Подробные уведомления" data-action="all-notices"></button>
         </div>
         <div class="settings-row">
           <span class="row-text"><span class="row-title-sm">Публичный DNS</span><span class="row-sub wrap">Адреса сайтов спрашивать у Cloudflare (1.1.1.1) и Яндекса (77.88.8.8), а не у роутера — если его DNS не отвечает. Выключите — DNS снова от роутера.</span></span>
@@ -1261,8 +1273,8 @@ function cfStatus(st) {
   } else if (tg.worker_update && !updating) {
     notes.push(
       cf.has_token && !cf.token_error
-        ? '<p class="note">Вышел новый код воркера: он тратит меньше процессорного времени Cloudflare, и загрузки обрываются реже. FI обновит его сам — или нажмите «Обновить код».</p>'
-        : '<p class="note warn">Вышел новый код воркера: он тратит меньше процессорного времени Cloudflare, и загрузки обрываются реже. Нажмите «Обновить код» — понадобится токен (шаги 2 и 3 мастера), и дальше FI будет обновлять воркер сам.</p>',
+        ? '<p class="note">Вышел новый код воркера. Он подтверждает соединение с сайтом до открытия туннеля. FI обновит его сам, или нажмите «Обновить код».</p>'
+        : '<p class="note warn">Вышел новый код воркера. Он подтверждает соединение с сайтом до открытия туннеля. Нажмите «Обновить код» и следуйте шагам мастера.</p>',
     );
   }
 
@@ -1289,9 +1301,22 @@ function cfStatus(st) {
           ${noticeLine()}
           <button class="link-btn" data-action="cf-flag" data-name="manual">${s.manual ? 'Скрыть ручную настройку' : 'Ручная настройка'}</button>
         </div>
+        ${workerBackups(st)}
         ${s.manual ? cfManualRows(st) : ''}
       </div>
     </section>`;
+}
+
+function workerBackups(st) {
+  const backups = st.telegram?.worker_backups ?? [];
+  return `<div class="settings-row column">
+    <span class="row-text"><span class="row-title-sm">Резервные воркеры</span><span class="row-sub wrap">До трёх своих адресов. Установите на каждом тот же код FI. Резерв используется при сбое соединения. Лимит бесплатного аккаунта остаётся общим.</span></span>
+    ${backups.length ? `<div class="chips">${backups.map((host) => `<button class="chip" data-action="worker-backup-remove" data-host="${esc(host)}" title="Убрать из резерва">${esc(host)} ×</button>`).join('')}</div>` : ''}
+    ${backups.length < 3 ? `<form class="input-row" data-form="worker-backup">
+      <label class="input"><input id="worker-backup-input" aria-label="Адрес резервного воркера" autocomplete="off" spellcheck="false" placeholder="резерв.имя.workers.dev" value="${esc(state.workerBackup)}" required></label>
+      <button class="btn sm" type="submit">Добавить</button>
+    </form>` : ''}
+  </div>`;
 }
 
 // cfYouTube — ролики с серверов Google, которые провайдер закрыл по адресу.
@@ -1386,7 +1411,7 @@ function cfPrograms(st) {
     .join('');
   const notes = [];
   if (p.error) notes.push(`<p class="note warn">${esc(p.error)}</p>`);
-  else if (apps.length && p.old_worker) notes.push('<p class="note warn">В воркере старый код: программам он открывает только порт 443. Обновите код воркера выше — тогда откроются и остальные порты.</p>');
+  else if (apps.length && p.old_worker) notes.push('<p class="note warn">Обновите код воркера выше, чтобы программы быстрее получали соединение или причину отказа.</p>');
   if (!inRow) notes.push(said);
   if (apps.length && p.proxy && (p.conns || p.failed)) {
     const viaWorker = Math.max(0, (p.conns ?? 0) - (p.direct ?? 0));
@@ -1965,8 +1990,11 @@ document.addEventListener('click', (event) => {
     case 'look-motion':
       setLook({ motion: !state.look.motion });
       break;
+    case 'all-notices':
+      setLook({ all_notices: !state.look.all_notices });
+      break;
     case 'look-reset':
-      setLook({ ...DEFAULT_LOOK, theme: state.look.theme });
+      setLook({ ...DEFAULT_LOOK, theme: state.look.theme, all_notices: state.look.all_notices });
       break;
     case 'tg-toggle':
       command('set_telegram', { on: !state.status?.telegram?.enabled });
@@ -2009,6 +2037,9 @@ document.addEventListener('click', (event) => {
       break;
     case 'worker-copy':
       fileAction('/app/worker/copy', () => 'Код воркера скопирован. В Cloudflare: воркер → Edit code → стереть всё, вставить → Deploy, затем «Проверить» здесь.');
+      break;
+    case 'worker-backup-remove':
+      command('set_worker_backups', { hosts: (state.status?.telegram?.worker_backups ?? []).filter((host) => host !== el.dataset.host) });
       break;
     case 'worker-recheck':
       command('recheck_worker');
@@ -2183,7 +2214,7 @@ document.addEventListener('click', (event) => {
 
 document.addEventListener('submit', (event) => {
   const form = event.target.dataset.form;
-  if (form !== 'site' && form !== 'worker' && form !== 'via-worker' && form !== 'cf-setup') return;
+  if (!['site', 'worker', 'worker-backup', 'via-worker', 'cf-setup'].includes(form)) return;
   event.preventDefault();
   if (form === 'cf-setup') {
     setupWorker();
@@ -2197,12 +2228,24 @@ document.addEventListener('submit', (event) => {
     addViaWorkerSite();
     return;
   }
+  if (form === 'worker-backup') {
+    const host = state.workerBackup.trim();
+    if (host) {
+      state.workerBackup = '';
+      command('set_worker_backups', { hosts: [...(state.status?.telegram?.worker_backups ?? []), host] });
+    }
+    return;
+  }
   const host = document.getElementById('worker-input')?.value ?? '';
   state.worker = null;
   command('set_telegram_worker', { host });
 });
 
 document.addEventListener('input', (event) => {
+  if (event.target.id === 'worker-backup-input') {
+    state.workerBackup = event.target.value;
+    return;
+  }
   if (event.target.id === 'worker-input') {
     state.worker = event.target.value;
     return;

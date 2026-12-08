@@ -202,6 +202,13 @@ func (d *Daemon) Handle(ctx context.Context, method string, params json.RawMessa
 		if err = decode(params, &p); err == nil {
 			err = d.SetTelegramWorker(p.Host)
 		}
+	case "set_worker_backups":
+		var p struct {
+			Hosts []string `json:"hosts"`
+		}
+		if err = decode(params, &p); err == nil {
+			err = d.SetWorkerBackups(p.Hosts)
+		}
 	case "check_base":
 		err = d.CheckBaseUpdate(ctx)
 	case "update_base":

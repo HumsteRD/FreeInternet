@@ -46,7 +46,7 @@ type Config struct {
 	Enabled    bool            `json:"enabled"`
 	BaseDir    string          `json:"base_dir"`        // установленный набор стратегий
 	Strategy   string          `json:"strategy"`        // выбранная стратегия; пусто — ещё не подобрана
-	GameMode   string          `json:"game_mode"`       // off, games, tcp, udp, all
+	GameMode   string          `json:"game_mode"`       // off, match, games, tcp, udp, all
 	Games      []string        `json:"games,omitempty"` // игры для режима games
 	Ipset      lists.IpsetMode `json:"ipset"`
 	AutoFix    bool            `json:"auto_fix"`          // подбирать стратегию заново, если сервис перестал работать
@@ -86,10 +86,11 @@ type App struct {
 
 // Telegram — встроенный прокси для Telegram Desktop.
 type Telegram struct {
-	Enabled bool   `json:"enabled"`
-	Port    int    `json:"port"`
-	Secret  string `json:"secret"`           // 32 шестнадцатеричных символа; создаётся при первом запуске
-	Worker  string `json:"worker,omitempty"` // домен Cloudflare Worker: путь в Telegram, если его адреса закрыты по IP
+	Enabled       bool     `json:"enabled"`
+	Port          int      `json:"port"`
+	Secret        string   `json:"secret"`           // 32 шестнадцатеричных символа; создаётся при первом запуске
+	Worker        string   `json:"worker,omitempty"` // домен Cloudflare Worker: путь в Telegram, если его адреса закрыты по IP
+	WorkerBackups []string `json:"worker_backups,omitempty"`
 	// SharedCF — ходить в Telegram и через общие домены Cloudflare проекта tg-ws-proxy,
 	// если прямой путь закрыт.
 	SharedCF bool `json:"shared_cf"`

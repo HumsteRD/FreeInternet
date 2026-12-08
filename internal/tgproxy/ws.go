@@ -77,9 +77,11 @@ func (w *wsConn) ended() {
 
 // statusError — сервер ответил не переходом на WebSocket.
 type statusError struct {
-	code     int
-	location string
-	body     string // начало ответа: по нему видно, кто отказал — воркер или сам Cloudflare
+	code       int
+	location   string
+	platform   string // FI Worker response classification, if present
+	retryAfter string
+	body       string // начало ответа: по нему видно, кто отказал — воркер или сам Cloudflare
 }
 
 func (e *statusError) Error() string {
@@ -125,6 +127,8 @@ func dialWS(ctx context.Context, addr, host, path string) (*wsConn, error) {
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, func() { raw.Close() })
+	defer stop()
 	conn := tls.Client(raw, &tls.Config{ServerName: host, NextProtos: []string{"http/1.1"}, RootCAs: rootCAs})
 	if deadline, ok := ctx.Deadline(); ok {
 		conn.SetDeadline(deadline)
@@ -159,11 +163,18 @@ func dialWS(ctx context.Context, addr, host, path string) (*wsConn, error) {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		resp.Body.Close()
 		conn.Close()
-		return nil, &statusError{code: resp.StatusCode, location: resp.Header.Get("Location"), body: string(body)}
+		return nil, &statusError{
+			code: resp.StatusCode, location: resp.Header.Get("Location"),
+			platform: resp.Header.Get("X-FI-Upstream"), retryAfter: resp.Header.Get("Retry-After"), body: string(body),
+		}
 	}
 	if resp.Header.Get("Sec-WebSocket-Accept") != acceptKey(key) {
 		conn.Close()
 		return nil, errors.New("сервер WebSocket ответил неверным ключом")
+	}
+	if !stop() || ctx.Err() != nil {
+		conn.Close()
+		return nil, ctx.Err()
 	}
 	conn.SetDeadline(time.Time{})
 	return &wsConn{conn: conn, br: br, host: host}, nil
@@ -307,7 +318,10 @@ func (w *wsConn) alive() bool {
 }
 
 func (w *wsConn) close() {
-	w.closed.Store(true)
+	if w.closed.Swap(true) {
+		return
+	}
+	w.conn.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
 	w.writeFrame(opClose, nil)
 	w.conn.Close()
 }

@@ -118,6 +118,14 @@ func Transport() *http.Transport {
 	return t
 }
 
+// DirectClient keeps strategy discovery and its DNS queries off HTTP_PROXY and
+// HTTPS_PROXY so measurements use the same path as the raw TLS/QUIC probes.
+var DirectClient = func() *http.Client {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = nil
+	return &http.Client{Transport: t}
+}()
+
 func lookupDoH(ctx context.Context, host string) (string, error) {
 	var errs []error
 	for _, endpoint := range dohEndpoints {
@@ -137,7 +145,7 @@ func queryDoH(ctx context.Context, endpoint, host string) (string, error) {
 		return "", err
 	}
 	req.Header.Set("Accept", "application/dns-json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := DirectClient.Do(req)
 	if err != nil {
 		return "", err
 	}

@@ -18,6 +18,7 @@ type BaseStatus struct {
 	Version         string    `json:"version,omitempty"`
 	Installed       time.Time `json:"installed,omitzero"`
 	Latest          string    `json:"latest,omitempty"`
+	Upstream        string    `json:"upstream,omitempty"`
 	UpdateAvailable bool      `json:"update_available"`
 	CheckedAt       time.Time `json:"checked_at,omitzero"`
 	AutoUpdate      bool      `json:"auto_update"`
@@ -29,6 +30,7 @@ func (d *Daemon) baseStatusLocked() BaseStatus {
 		Version:         d.base.Version,
 		Installed:       d.base.Imported,
 		Latest:          d.latest.Version,
+		Upstream:        d.latest.UpstreamVersion,
 		UpdateAvailable: d.latest.Version != "" && (d.baseErr != nil || flowseal.Newer(d.latest.Version, d.base.Version)),
 		CheckedAt:       d.latestChecked,
 		AutoUpdate:      d.cfg.AutoUpdate,

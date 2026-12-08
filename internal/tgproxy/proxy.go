@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -110,10 +111,12 @@ type Server struct {
 	workerPausedUntil time.Time // воркер молча закрывал соединения — до этого времени в обход него
 	// cantReach — сайты, к которым воркер подключиться не может (стоят за Cloudflare), и до
 	// какого времени это помнить: см. cfnet.go.
-	cantReach map[workerDestination]time.Time
+	cantReach     map[workerDestination]time.Time
+	workerBackups []string
 	// plainPump — просить воркер пересылать данные сайтов по мере прихода, без чтения записями
 	// TLS: проверка VerifyPump показала, что быстрая пересылка в этом воркере не работает.
-	plainPump atomic.Bool
+	plainPump     atomic.Bool
+	workerVersion atomic.Int64
 
 	edge  edgeState  // быстрые входы в Cloudflare
 	usage usageState // расход бесплатного тарифа Cloudflare: запросы за сутки, лимит, обрывы
@@ -565,6 +568,12 @@ func (s *Server) setPreferred(name string) {
 func raceRoutes(ctx context.Context, k poolKey, routes []func(context.Context, poolKey) (upstream, error)) (up upstream, winner int, err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if ctx.Err() != nil {
+		return nil, -1, ctx.Err()
+	}
+	if len(routes) == 0 {
+		return nil, -1, errNoRoute
+	}
 	type result struct {
 		up  upstream
 		err error
@@ -584,9 +593,24 @@ func raceRoutes(ctx context.Context, k poolKey, routes []func(context.Context, p
 	timer := time.NewTimer(raceDelay)
 	defer timer.Stop()
 
+	done := 0
+	defer func() {
+		cancel()
+		if pending := started - done; pending > 0 {
+			go func() {
+				for range pending {
+					if late := <-results; late.up != nil {
+						late.up.close()
+					}
+				}
+			}()
+		}
+	}()
 	var errs []error
-	for done := 0; done < started; {
+	for done < started {
 		select {
+		case <-ctx.Done():
+			return nil, -1, ctx.Err()
 		case <-timer.C:
 			if started < len(routes) {
 				start()
@@ -594,19 +618,16 @@ func raceRoutes(ctx context.Context, k poolKey, routes []func(context.Context, p
 			}
 		case r := <-results:
 			done++
-			if r.err == nil {
-				if pending := started - done; pending > 0 {
-					go func() { // опоздавшие пути: соединения уже не нужны
-						for range pending {
-							if late := <-results; late.err == nil {
-								late.up.close()
-							}
-						}
-					}()
-				}
+			if r.err == nil && r.up != nil && ctx.Err() == nil {
 				return r.up, r.i, nil
 			}
-			if !errors.Is(r.err, errNoCF) {
+			if r.up != nil {
+				r.up.close()
+			}
+			if ctx.Err() != nil {
+				return nil, -1, ctx.Err()
+			}
+			if r.err != nil && !errors.Is(r.err, errNoCF) {
 				errs = append(errs, r.err)
 			}
 			if started < len(routes) {
@@ -615,12 +636,15 @@ func raceRoutes(ctx context.Context, k poolKey, routes []func(context.Context, p
 			}
 		}
 	}
+	if len(errs) == 0 {
+		return nil, -1, errNoRoute
+	}
 	return nil, -1, errors.Join(errs...)
 }
 
 // workerPath — запрос к нашему воркеру: какой дата-центр открыть.
 func workerPath(k poolKey) string {
-	path := fmt.Sprintf("/?dc=%d", k.dc)
+	path := fmt.Sprintf("/?dc=%d&ready=1", k.dc)
 	if k.test {
 		path += "&test=1"
 	}
@@ -630,40 +654,18 @@ func workerPath(k poolKey) string {
 // dialWorker подключается к Telegram через Cloudflare Worker: тот открывает TCP до дата-центра
 // и перекладывает байты в WebSocket. Границы сообщений ему не важны — соединение потоковое.
 func (s *Server) dialWorker(ctx context.Context, k poolKey) (upstream, error) {
-	if s.workerLimited() {
-		return nil, s.limitError()
+	ws, err := s.tryPrivateWorkers(ctx, true, func(ctx context.Context, worker string) (*wsConn, error) {
+		return s.dialPrivateWorker(ctx, worker, workerPath(k))
+	})
+	if err != nil {
+		var status *statusError
+		if errors.As(err, &status) && status.code == http.StatusBadGateway && status.platform == "tcp" {
+			return nil, fmt.Errorf("TCP от воркера до DC%d: %s", k.dc, strings.TrimSpace(status.body))
+		}
+		return nil, err
 	}
-	var errs []error
-	cooling := false
-	for _, ip := range s.cfAddrs(ctx, s.Worker, s.edges(s.Worker)) {
-		key := "worker@" + ip
-		if s.coolingDown(key) {
-			cooling = true
-			continue
-		}
-		dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
-		ws, err := dialWS(dialCtx, net.JoinHostPort(ip, workerPort), s.Worker, workerPath(k))
-		cancel()
-		if s.noteWorkerDial(err) {
-			return nil, s.limitError() // лимит один на все адреса: другой адрес ответит тем же
-		}
-		if err == nil {
-			ws.raw, ws.viaWorker, ws.onCut = true, true, s.noteCut
-			return ws, nil
-		}
-		// Отказавший вход в Cloudflare убирается из быстрых, остальные адреса отдыхают минуту.
-		if !s.dropEdge(ip, err) && ctx.Err() == nil {
-			s.markFailed(key)
-		}
-		errs = append(errs, fmt.Errorf("воркер %s через %s: %w", s.Worker, ip, err))
-	}
-	switch {
-	case len(errs) > 0:
-		return nil, errors.Join(errs...)
-	case cooling: // адреса есть, но все недавно не ответили: это не «адрес не найден»
-		return nil, fmt.Errorf("воркер %s: все адреса на паузе после ошибок", s.Worker)
-	}
-	return nil, fmt.Errorf("воркер %s: адрес не найден", s.Worker)
+	ws.raw, ws.viaWorker, ws.onCut = true, true, s.noteCut
+	return ws, nil
 }
 
 // NormalizeWorker приводит адрес воркера к домену: из «https://x.workers.dev/» выходит «x.workers.dev».
@@ -677,7 +679,7 @@ func NormalizeWorker(value string) (string, error) {
 		host = host[:i]
 	}
 	host = strings.ToLower(strings.Trim(host, "."))
-	if !strings.Contains(host, ".") || strings.ContainsAny(host, " \t:@\\") {
+	if !hostPattern.MatchString(host) || len(host) > 253 {
 		return "", fmt.Errorf("%q не похоже на домен воркера", value)
 	}
 	return host, nil
@@ -813,7 +815,9 @@ func (s *Server) markFailed(key string) {
 	if s.failed == nil {
 		s.failed = map[string]time.Time{}
 	}
-	s.failed[key] = time.Now().Add(failCooldown)
+	if until := time.Now().Add(failCooldown); until.After(s.failed[key]) {
+		s.failed[key] = until
+	}
 }
 
 // countWorker отмечает соединения, прошедшие через Cloudflare: воркер или общие домены.

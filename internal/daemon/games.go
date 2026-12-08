@@ -4,8 +4,39 @@ import (
 	"fmt"
 	"slices"
 
+	"fi/internal/diag"
 	"fi/internal/strategy"
 )
+
+func (d *Daemon) matchQuiet() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.matchGame != ""
+}
+
+func (d *Daemon) refreshMatch(ac string) bool {
+	d.mu.Lock()
+	enabled := d.cfg.GameMode == "match"
+	d.mu.Unlock()
+	title := ""
+	if enabled {
+		title = diag.ActiveGame()
+		if title == "" {
+			title = ac
+		}
+	}
+	d.mu.Lock()
+	if d.cfg.GameMode != "match" {
+		title = ""
+	}
+	previous := d.matchGame
+	d.matchGame = title
+	d.mu.Unlock()
+	if previous != "" && title == "" && ac == "" {
+		d.afterGame()
+	}
+	return title != ""
+}
 
 // SetGames выбирает игры для игрового режима и перезапускает движок, если режим «игры» включён.
 func (d *Daemon) SetGames(ids []string) error {

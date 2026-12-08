@@ -264,15 +264,25 @@ func (p *AppProxy) open(ctx context.Context, host string, port int) (net.Conn, a
 		conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 		return conn, appLocal, err
 	}
-	if p.dial != nil {
+	if p.dial != nil && p.Server == nil {
 		conn, err := p.dial(ctx, host, port)
 		return conn, appWorker, err
 	}
 	if p.Server == nil || p.Server.Worker == "" {
 		return nil, appWorker, errNoWorker
 	}
-	if !p.Server.WorkerCantReach(ctx, host, port) {
-		conn, err := p.Server.dialWorkerTCP(ctx, host, port)
+	// With TCP confirmation, the Worker can resolve its own destination. Older
+	// versions still need the DNS precheck because their failure arrives after CONNECT.
+	cantReach := IsCloudflareIP(net.ParseIP(hostKey(host)))
+	if p.Server.workerVersion.Load() < workerVersionReady && !cantReach {
+		cantReach = p.Server.WorkerCantReach(ctx, host, port)
+	}
+	if !cantReach {
+		dial := p.Server.dialWorkerTCP
+		if p.dial != nil {
+			dial = p.dial
+		}
+		conn, err := dial(ctx, host, port)
 		if !errors.Is(err, ErrBehindCloudflare) && !errors.Is(err, errWorkerRefused) {
 			return conn, appWorker, err
 		}

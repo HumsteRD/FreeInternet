@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -22,11 +23,12 @@ import (
 
 // TelegramStatus — состояние прокси для Telegram.
 type TelegramStatus struct {
-	Enabled bool   `json:"enabled"`
-	Address string `json:"address"`
-	Link    string `json:"link,omitempty"`   // tg://proxy — открывает настройку в Telegram Desktop
-	Worker  string `json:"worker,omitempty"` // домен Cloudflare Worker, если задан
-	Route   string `json:"route,omitempty"`  // каким путём прокси дошёл до Telegram при последней проверке
+	Enabled       bool     `json:"enabled"`
+	Address       string   `json:"address"`
+	Link          string   `json:"link,omitempty"`   // tg://proxy — открывает настройку в Telegram Desktop
+	Worker        string   `json:"worker,omitempty"` // домен Cloudflare Worker, если задан
+	WorkerBackups []string `json:"worker_backups,omitempty"`
+	Route         string   `json:"route,omitempty"` // каким путём прокси дошёл до Telegram при последней проверке
 	// SharedCF — включены общие домены Cloudflare (tg-ws-proxy); CFDomains — сколько их известно.
 	SharedCF  bool   `json:"shared_cf"`
 	CFDomains int    `json:"cf_domains"`
@@ -85,14 +87,15 @@ func telegramSecret(machine string) []byte {
 // сам VPN, и быстрее, чем воркер. VPN выключат — окно поставит сценарий снова.
 func (d *Daemon) telegramStatusLocked(vpn string) TelegramStatus {
 	st := TelegramStatus{
-		Enabled:   d.cfg.Telegram.Enabled,
-		Address:   telegramAddr(d.cfg.Telegram.Port),
-		Worker:    d.cfg.Telegram.Worker,
-		Route:     d.tgRoute,
-		SharedCF:  d.cfg.Telegram.SharedCF,
-		CFDomains: len(d.tgCF),
-		Error:     d.tgErr,
-		MiniApps:  d.cfg.Telegram.MiniApps,
+		Enabled:       d.cfg.Telegram.Enabled,
+		Address:       telegramAddr(d.cfg.Telegram.Port),
+		Worker:        d.cfg.Telegram.Worker,
+		WorkerBackups: slices.Clone(d.cfg.Telegram.WorkerBackups),
+		Route:         d.tgRoute,
+		SharedCF:      d.cfg.Telegram.SharedCF,
+		CFDomains:     len(d.tgCF),
+		Error:         d.tgErr,
+		MiniApps:      d.cfg.Telegram.MiniApps,
 	}
 	if st.Enabled && st.MiniApps {
 		st.MiniAppsError = d.webErr
@@ -251,6 +254,10 @@ func (d *Daemon) SetTelegramWorker(value string) error {
 	same := d.cfg.Telegram.Worker == host
 	d.cfg.Telegram.Worker = host
 	err = d.saveLocked()
+	if err == nil && !same {
+		d.workerVer, d.workerRetries = 0, 0
+		d.workerKeyOK = nil
+	}
 	enabled := d.cfg.Telegram.Enabled
 	d.mu.Unlock()
 	if err != nil || same {
@@ -261,6 +268,39 @@ func (d *Daemon) SetTelegramWorker(value string) error {
 		d.startTelegram()
 	}
 	d.log.Info("путь в Telegram изменён", "worker", host)
+	return nil
+}
+
+// SetWorkerBackups configures ordered failover for new connections.
+func (d *Daemon) SetWorkerBackups(values []string) error {
+	if len(values) > tgproxy.MaxWorkerBackups {
+		return fmt.Errorf("можно добавить до %d резервных воркеров", tgproxy.MaxWorkerBackups)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(values) > 0 && d.cfg.Telegram.Worker == "" {
+		return errors.New("сначала настройте основной воркер")
+	}
+	var backups []string
+	for _, value := range values {
+		host, err := tgproxy.NormalizeWorker(value)
+		if err != nil {
+			return err
+		}
+		if host == "" || d.cfg.Telegram.Worker == host || slices.Contains(backups, host) {
+			return errors.New("резервные воркеры должны иметь разные адреса и отличаться от основного")
+		}
+		backups = append(backups, host)
+	}
+	previous := d.cfg.Telegram.WorkerBackups
+	d.cfg.Telegram.WorkerBackups = backups
+	if err := d.saveLocked(); err != nil {
+		d.cfg.Telegram.WorkerBackups = previous
+		return err
+	}
+	if d.tg != nil {
+		d.tg.SetWorkerBackups(backups)
+	}
 	return nil
 }
 
@@ -280,6 +320,8 @@ func (d *Daemon) startTelegram() {
 		Log:            d.log,
 		LookupFallback: probe.LookupDoH,
 	}
+	srv.SetWorkerVersion(d.workerVer)
+	srv.SetWorkerBackups(d.cfg.Telegram.WorkerBackups)
 	if d.cfg.Telegram.SharedCF {
 		srv.SetCFDomains(d.tgCF)
 	}
@@ -289,6 +331,9 @@ func (d *Daemon) startTelegram() {
 	d.tg, d.tgCtx, d.tgStop, d.tgDone, d.tgErr, d.webErr, d.appsErr = srv, ctx, cancel, done, "", "", ""
 	d.webDone = d.startMiniAppsLocked(ctx, srv)
 	d.appsDone = d.startProgramsLocked(ctx, srv)
+	if srv.Worker != "" {
+		go d.checkWorkerVersion(ctx, srv.Worker)
+	}
 
 	go func() {
 		defer close(done)

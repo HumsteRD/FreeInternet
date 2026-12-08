@@ -94,6 +94,25 @@ func processes() ([]string, error) {
 	return names, nil
 }
 
+// ActiveGame matches known game executables using the Windows process list.
+func ActiveGame() string {
+	names, _ := processes()
+	for _, entry := range []struct{ exe, title string }{
+		{"cs2.exe", "Counter-Strike 2"}, {"dota2.exe", "Dota 2"},
+		{"valorant-win64-shipping.exe", "Valorant"}, {"league of legends.exe", "League of Legends"},
+		{"fortniteclient-win64-shipping.exe", "Fortnite"}, {"robloxplayerbeta.exe", "Roblox"},
+		{"minecraft.windows.exe", "Minecraft"}, {"r5apex.exe", "Apex Legends"},
+		{"tslgame.exe", "PUBG"},
+	} {
+		for _, name := range names {
+			if name == entry.exe {
+				return entry.title
+			}
+		}
+	}
+	return ""
+}
+
 // dohConfigured ищет DohFlags у адресов DNS: так Windows 11 хранит DNS поверх HTTPS
 // для каждого подключения (…\{адаптер}\DohInterfaceSettings\Doh\{адрес}).
 func dohConfigured(parent registry.Key, path string, depth int) bool {

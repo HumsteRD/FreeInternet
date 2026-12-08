@@ -3,7 +3,6 @@ package tgproxy
 import (
 	"errors"
 	"fmt"
-	"net/http"
 	"sync"
 	"time"
 )
@@ -93,7 +92,7 @@ func (s *Server) noteWorkerDial(err error) bool {
 		return false // до Cloudflare запрос не дошёл: соединение не открылось
 	}
 	s.noteRequests(1)
-	if se == nil || (se.code != http.StatusTooManyRequests && se.cfCode() != 1027) {
+	if se == nil || se.cfCode() != 1027 {
 		return false
 	}
 	now := usageNow()

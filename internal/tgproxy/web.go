@@ -489,7 +489,7 @@ func firstAnswer(conn net.Conn, data []byte, wait time.Duration) ([]byte, error)
 
 // WorkerTLS проверяет, что сайт открывается через воркер: рукопожатие TLS до него.
 func (s *Server) WorkerTLS(ctx context.Context, host string) error {
-	return s.workerTLS(ctx, host, s.plainPump.Load())
+	return s.workerTLS(ctx, host, s.plainPump.Load(), true)
 }
 
 // VerifyPump проверяет пересылку данных сайта через воркер настоящим рукопожатием TLS. Восьмая
@@ -501,7 +501,7 @@ func (s *Server) VerifyPump(ctx context.Context, host string) error {
 	return s.verifyPump(func(plain bool) error {
 		tctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		return s.workerTLS(tctx, host, plain)
+		return s.workerTLS(tctx, host, plain, false)
 	})
 }
 
@@ -524,8 +524,8 @@ func (s *Server) verifyPump(try func(plain bool) error) error {
 // PlainPump — воркер пересылает данные сайтов по-простому: быстрая пересылка не прошла проверку.
 func (s *Server) PlainPump() bool { return s.plainPump.Load() }
 
-func (s *Server) workerTLS(ctx context.Context, host string, plain bool) error {
-	conn, err := s.dialWorkerTCPWith(ctx, host, 443, plain)
+func (s *Server) workerTLS(ctx context.Context, host string, plain, backups bool) error {
+	conn, err := s.dialWorkerTCPWith(ctx, host, 443, plain, backups)
 	if err != nil {
 		return err
 	}
@@ -668,64 +668,54 @@ func relay(client net.Conn, clientBuf *bufio.Reader, upstream net.Conn) {
 
 // dialWorkerTCP открывает через Cloudflare Worker сырое TCP-соединение с сайтом.
 func (s *Server) dialWorkerTCP(ctx context.Context, host string, port int) (net.Conn, error) {
-	return s.dialWorkerTCPWith(ctx, host, port, s.plainPump.Load())
+	return s.dialWorkerTCPWith(ctx, host, port, s.plainPump.Load(), true)
 }
 
 // dialWorkerTCPWith — то же, но способ пересылки задан явно: plain — по мере прихода.
-func (s *Server) dialWorkerTCPWith(ctx context.Context, host string, port int, plain bool) (net.Conn, error) {
+func (s *Server) dialWorkerTCPWith(ctx context.Context, host string, port int, plain, backups bool) (net.Conn, error) {
 	if s.workerLimited() {
 		return nil, s.limitError()
 	}
 	if err := s.cantReachError(host, port); err != nil {
 		return nil, err
 	}
-	path := fmt.Sprintf("/?host=%s&port=%d", url.QueryEscape(host), port)
+	path := fmt.Sprintf("/?host=%s&port=%d&ready=1", url.QueryEscape(host), port)
 	if s.WorkerKey != "" {
 		path += "&key=" + url.QueryEscape(s.WorkerKey)
 	}
 	if plain {
 		path += "&p=0"
 	}
-	var errs []error
-	for _, ip := range s.cfAddrs(ctx, s.Worker, s.edges(s.Worker)) {
-		dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
-		ws, err := dialWS(dialCtx, net.JoinHostPort(ip, workerPort), s.Worker, path)
-		cancel()
-		if s.noteWorkerDial(err) {
-			return nil, s.limitError() // лимит один на все адреса: другой адрес ответит тем же
+	ws, err := s.tryPrivateWorkers(ctx, backups, func(ctx context.Context, worker string) (*wsConn, error) {
+		return s.dialPrivateWorker(ctx, worker, path)
+	})
+	if err == nil {
+		ws.raw, ws.onCut = true, s.noteCut
+		stream := newWSStream(ws)
+		stream.onRefused = func() error { return s.refused(host, port) }
+		return stream, nil
+	}
+	var se *statusError
+	if errors.As(err, &se) && se.code == http.StatusBadGateway && se.platform == "tcp" {
+		if refusedByPlatform(se.body) {
+			return nil, s.refused(host, port)
 		}
-		if err == nil {
-			ws.raw, ws.onCut = true, s.noteCut
-			stream := newWSStream(ws)
-			stream.onRefused = func() error { return s.refused(host, port) }
-			return stream, nil
-		}
-		// Ответ самого воркера — приговор: через другой адрес Cloudflare он ответит то же.
-		// Отказ самого Cloudflare (ошибка 1034 на адресе, который не обслуживает воркер) — нет:
-		// запрос до воркера не дошёл, и стоит пойти через следующий адрес.
-		var se *statusError
-		if errors.As(err, &se) && !se.fromEdge() {
-			switch se.code {
-			case http.StatusBadRequest:
-				return nil, fmt.Errorf("воркер %s не умеет открывать сайты Telegram — обновите его код из FI", s.Worker)
-			case http.StatusBadGateway:
-				return nil, fmt.Errorf("воркер %s не смог подключиться к %s", s.Worker, host)
-			case http.StatusForbidden:
-				// Воркер до версии 8 пускал только к порту 443 и только по имени сайта: программам,
-				// запущенным через Cloudflare, этого мало.
-				if strings.Contains(se.body, "порт 443") || strings.Contains(se.body, "имя сайта") {
-					return nil, fmt.Errorf("воркер %s пускает только к сайтам на порту 443 — обновите его код, чтобы он открыл %s:%d", s.Worker, host, port)
-				}
-				return nil, fmt.Errorf("воркер %s не пускает к %s: обновите его код в разделе Cloudflare", s.Worker, host)
+		return nil, fmt.Errorf("TCP от воркера до %s:%d: %s", host, port, strings.TrimSpace(se.body))
+	}
+	if errors.As(err, &se) && !se.fromEdge() {
+		switch se.code {
+		case http.StatusBadRequest:
+			return nil, errors.New("воркер не умеет открывать сайты Telegram — обновите его код из FI")
+		case http.StatusBadGateway:
+			return nil, fmt.Errorf("воркер не смог подключиться к %s", host)
+		case http.StatusForbidden:
+			if strings.Contains(se.body, "порт 443") || strings.Contains(se.body, "имя сайта") {
+				return nil, fmt.Errorf("воркер пускает только к сайтам на порту 443 — обновите его код, чтобы открыть %s:%d", host, port)
 			}
+			return nil, fmt.Errorf("воркер не пускает к %s: проверьте код и ключ FI в разделе Cloudflare", host)
 		}
-		s.dropEdge(ip, err)
-		errs = append(errs, fmt.Errorf("воркер %s через %s: %w", s.Worker, ip, err))
 	}
-	if len(errs) == 0 {
-		return nil, fmt.Errorf("воркер %s: адрес не найден", s.Worker)
-	}
-	return nil, errors.Join(errs...)
+	return nil, err
 }
 
 // WorkerVersionWeb — версия кода воркера, которая правильно пересылает данные: версии 1–4
@@ -739,10 +729,16 @@ const WorkerVersionWeb = 5
 // Видео и файлы через воркер поэтому шли рывками.
 const WorkerVersionFast = 7
 
-// WorkerVersionCurrent — версия кода воркера, вшитого в эту сборку FI. Восьмая читает запись
-// TLS целиком одним вызовом (вчетверо меньше процессорного времени на мегабайт, чем кусками по
-// 4 КБ) и с ключом FI открывает любой порт — это нужно программам, запущенным через Cloudflare.
-const WorkerVersionCurrent = 8
+// workerVersionReady understands ready=1 and confirms the TCP connection before HTTP 101.
+const workerVersionReady = 9
+
+// WorkerVersionCurrent — версия кода воркера, вшитого в эту сборку FI.
+const WorkerVersionCurrent = workerVersionReady
+
+// SetWorkerVersion records the verified version of the configured Worker.
+func (s *Server) SetWorkerVersion(version int) {
+	s.workerVersion.Store(int64(version))
+}
 
 var workerVersionRe = regexp.MustCompile(`версия (\d+)`)
 

@@ -17,7 +17,7 @@
 
 import { connect } from "cloudflare:sockets";
 
-const VERSION = 8;
+const VERSION = 9;
 
 // KEY — секрет FI: с ним воркер пускает к любым сайтам, без него — только к Telegram, чтобы
 // воркером не воспользовались как открытым прокси. FI вписывает его сам при копировании кода.
@@ -83,6 +83,20 @@ function text(body, status) {
 }
 
 const errText = (e) => String(e?.message || e).slice(0, 110);
+
+async function waitForTCP(socket) {
+  let timer;
+  try {
+    await Promise.race([
+      socket.opened,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("TCP connect timeout")), 3000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // bytes — содержимое сообщения WebSocket как байты. Двоичное сообщение приходит не обязательно
 // ArrayBuffer'ом: прежние версии воркера писали в сокет не те байты и соединение рвалось.
@@ -279,17 +293,32 @@ export default {
       }
     }
 
-    // Сначала WebSocket, потом TCP — в таком порядке пересылка работает. При обрыве причина
-    // уходит в кадре закрытия: её видно в журнале FI.
+    let socket;
+    try {
+      socket = connect({ hostname: address, port });
+      if (url.searchParams.get("ready") === "1") {
+        socket.closed.catch(() => {});
+        await waitForTCP(socket);
+      }
+    } catch (e) {
+      if (socket) socket.close().catch(() => {});
+      return new Response(errText(e), {
+        status: 502,
+        headers: { "content-type": "text/plain; charset=utf-8", "X-FI-Upstream": "tcp" },
+      });
+    }
+
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
     const closeWith = (code, reason) => {
       try {
-        server.close(code, reason.slice(0, 120));
+        const encoded = new TextEncoder().encode(reason);
+        let end = Math.min(123, encoded.length);
+        while (end < encoded.length && (encoded[end] & 0xc0) === 0x80) end--;
+        server.close(code, new TextDecoder().decode(encoded.subarray(0, end)));
       } catch {}
     };
 
-    const socket = connect({ hostname: address, port });
     const writer = socket.writable.getWriter();
     socket.closed.catch((e) => closeWith(1011, "tcp: " + errText(e)));
 

@@ -24,6 +24,8 @@ func InternetRoute() (string, uint32) { return "", 0 }
 
 func AntiCheat() string { return "" }
 
+func ActiveGame() string { return "" }
+
 func ResetWFP() error { return errUnsupported }
 
 func KillWinws() int { return 0 }

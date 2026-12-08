@@ -259,6 +259,9 @@ func (d *Daemon) setupWorker(ctx context.Context, token, region string, remember
 	}
 	d.mu.Lock()
 	d.workerVer, d.workerRetries = tgproxy.WorkerVersionCurrent, 0
+	if d.tg != nil {
+		d.tg.SetWorkerVersion(d.workerVer)
+	}
 	d.mu.Unlock()
 	d.recheckWorker()
 	return domain, nil

@@ -23,6 +23,10 @@ import (
 // LatestURL — адрес последнего релиза; переменная, чтобы подменить в тестах.
 var LatestURL = "https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/latest"
 
+// FI currently runs winws.exe. Keep fresh installs working when the upstream
+// latest release has already moved to winws2.exe.
+var lastWinwsURL = "https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/tags/1.10.4"
+
 const (
 	userAgent       = "FI"
 	maxArchive      = 32 << 20 // архив релиза весит ~1,5 МБ
@@ -31,16 +35,37 @@ const (
 
 // Release — релиз набора.
 type Release struct {
-	Version   string    `json:"version"`
-	Published time.Time `json:"published"`
-	URL       string    `json:"-"`
-	SHA256    string    `json:"-"`
-	Size      int64     `json:"-"`
+	Version         string    `json:"version"`
+	UpstreamVersion string    `json:"-"` // set when the newest release needs a different engine
+	Published       time.Time `json:"published"`
+	URL             string    `json:"-"`
+	SHA256          string    `json:"-"`
+	Size            int64     `json:"-"`
 }
 
-// Latest узнаёт последний релиз и его zip-архив.
+// Latest returns the newest compatible release and records an incompatible
+// upstream version separately so it is never offered as an in-place update.
 func Latest(ctx context.Context, client *http.Client) (Release, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, LatestURL, nil)
+	latest, err := readRelease(ctx, client, LatestURL, true)
+	if err != nil || latest.URL != "" {
+		return latest, err
+	}
+	compatible, err := readRelease(ctx, client, lastWinwsURL, false)
+	if err != nil {
+		return Release{}, fmt.Errorf("Flowseal %s требует новое ядро, не удалось получить совместимый набор: %w", latest.Version, err)
+	}
+	compatible.UpstreamVersion = latest.Version
+	return compatible, nil
+}
+
+func needsNewEngine(version string) bool {
+	majorText, _, _ := strings.Cut(strings.TrimPrefix(version, "v"), ".")
+	major, err := strconv.Atoi(majorText)
+	return err == nil && major >= 2
+}
+
+func readRelease(ctx context.Context, client *http.Client, endpoint string, allowIncompatible bool) (Release, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return Release{}, err
 	}
@@ -71,6 +96,12 @@ func Latest(ctx context.Context, client *http.Client) (Release, error) {
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
 		return Release{}, fmt.Errorf("ответ GitHub не разобран: %w", err)
+	}
+	if needsNewEngine(body.Tag) {
+		if allowIncompatible {
+			return Release{Version: body.Tag, Published: body.Published}, nil
+		}
+		return Release{}, fmt.Errorf("Flowseal %s требует winws2.exe", body.Tag)
 	}
 	for _, a := range body.Assets {
 		if !strings.HasSuffix(a.Name, ".zip") {

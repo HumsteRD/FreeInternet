@@ -22,6 +22,9 @@ var themeBackgrounds = map[string]application.RGBA{
 	"neon":   application.NewRGB(0x07, 0x08, 0x12),
 	"forest": application.NewRGB(0x0C, 0x14, 0x10),
 	"ocean":  application.NewRGB(0x08, 0x11, 0x1C),
+	"ember":  application.NewRGB(0x1B, 0x10, 0x10),
+	"arctic": application.NewRGB(0x13, 0x1C, 0x25),
+	"sand":   application.NewRGB(0xF4, 0xED, 0xE1),
 }
 
 const defaultTheme = "dark"
@@ -36,12 +39,13 @@ var (
 
 // look — оформление окна, как его видит страница.
 type look struct {
-	Theme  string `json:"theme"`
-	Accent string `json:"accent"` // #RRGGBB; пусто — цвет темы
-	Font   string `json:"font"`
-	Radius string `json:"radius"` // sharp, round; пусто — обычные углы
-	Scale  int    `json:"scale"`  // 90, 110, 120 процентов; 0 — 100
-	Motion bool   `json:"motion"` // анимации
+	Theme      string `json:"theme"`
+	Accent     string `json:"accent"` // #RRGGBB; пусто — цвет темы
+	Font       string `json:"font"`
+	Radius     string `json:"radius"` // sharp, round; пусто — обычные углы
+	Scale      int    `json:"scale"`  // 90, 110, 120 процентов; 0 — 100
+	Motion     bool   `json:"motion"` // анимации
+	AllNotices bool   `json:"all_notices"`
 }
 
 // themeOf — сохранённая тема или тёмная, если не выбрана или неизвестна.
@@ -53,17 +57,18 @@ func themeOf(s traySettings) string {
 }
 
 func lookOf(s traySettings) look {
-	return look{Theme: themeOf(s), Accent: s.Accent, Font: s.Font, Radius: s.Radius, Scale: s.Scale, Motion: !s.NoMotion}
+	return look{Theme: themeOf(s), Accent: s.Accent, Font: s.Font, Radius: s.Radius, Scale: s.Scale, Motion: !s.NoMotion, AllNotices: s.AllNotices}
 }
 
 // lookChange — что поменять: только присланные поля.
 type lookChange struct {
-	Theme  *string `json:"theme"`
-	Accent *string `json:"accent"`
-	Font   *string `json:"font"`
-	Radius *string `json:"radius"`
-	Scale  *int    `json:"scale"`
-	Motion *bool   `json:"motion"`
+	Theme      *string `json:"theme"`
+	Accent     *string `json:"accent"`
+	Font       *string `json:"font"`
+	Radius     *string `json:"radius"`
+	Scale      *int    `json:"scale"`
+	Motion     *bool   `json:"motion"`
+	AllNotices *bool   `json:"all_notices"`
 }
 
 // apply проверяет и применяет изменения к настройкам окна.
@@ -97,6 +102,9 @@ func (c lookChange) apply(s *traySettings) error {
 	}
 	if c.Motion != nil {
 		s.NoMotion = !*c.Motion
+	}
+	if c.AllNotices != nil {
+		s.AllNotices = *c.AllNotices
 	}
 	return nil
 }

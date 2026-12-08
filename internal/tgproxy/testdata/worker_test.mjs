@@ -63,11 +63,12 @@ let connects = [];
 let written = [];
 let byobReads = 0;
 let server;
+let socketClosed = 0;
 
 globalThis.__fiSockets = {
   connect(address) {
     connects.push(`${address.hostname}:${address.port}`);
-    const { data, gates } = site;
+    const { data, gates, opened } = site;
     let off = 0;
     let gate = 0;
     let pulls = 0;
@@ -109,7 +110,13 @@ globalThis.__fiSockets = {
         written.push(Buffer.from(chunk));
       },
     });
-    return { readable, writable, closed: new Promise(() => {}), opened: Promise.resolve(), close: async () => {} };
+    return {
+      readable,
+      writable,
+      opened: opened ? opened() : Promise.resolve(),
+      closed: new Promise(() => {}),
+      close: async () => { socketClosed++; },
+    };
   },
 };
 
@@ -195,6 +202,25 @@ const join2 = (parts) => {
 };
 
 const worker = await load("worker.mjs", "");
+
+let tcpReady;
+site = { data: new Uint8Array(0), gates: [], opened: () => new Promise((resolve) => { tcpReady = resolve; }) };
+let upgraded = false;
+const pending = worker.fetch(request("dc=2&ready=1")).then((response) => {
+  upgraded = true;
+  return response;
+});
+await sleep(5);
+if (upgraded || !tcpReady) fail("Worker ответил до готовности TCP");
+tcpReady();
+if ((await pending).status !== 101) fail("Worker не подтвердил готовое TCP-соединение");
+
+const closedBefore = socketClosed;
+site = { data: new Uint8Array(0), gates: [], opened: () => Promise.reject(new Error("TCP refused")) };
+const tcpRefused = await worker.fetch(request("dc=2&ready=1"));
+if (tcpRefused.status !== 502 || tcpRefused.headers["X-FI-Upstream"] !== "tcp" || socketClosed !== closedBefore + 1) {
+  fail("Worker не вернул причину отказа TCP или оставил сокет открытым");
+}
 
 // ─── 1. Поток TLS: рукопожатие, большая загрузка, короткий хвост ─────────
 

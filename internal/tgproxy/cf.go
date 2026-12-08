@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -25,6 +26,8 @@ const CFDomainsURL = "https://raw.githubusercontent.com/Flowseal/tg-ws-proxy/mai
 const (
 	minCFDomains = 3 // меньше доменов в ответе — список испорчен, прежний лучше
 	cfTries      = 4 // сколько доменов пробовать за одно соединение, если сеть лежит
+	cfRetryMin   = time.Minute
+	cfRetryMax   = 15 * time.Minute
 )
 
 // errNoCF — общих доменов нет или путь не подходит (тестовые дата-центры).
@@ -170,7 +173,13 @@ func (s *Server) dialCF(ctx context.Context, k poolKey) (upstream, error) {
 			ws.viaCF, ws.cfBase = true, base
 			return ws, nil
 		}
-		if ctx.Err() == nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var status *statusError
+		if errors.As(err, &status) && (status.code == http.StatusTooManyRequests || status.cfCode() == 1015) {
+			s.coolDownCF(base, status.retryAfter)
+		} else {
 			s.markFailed(key)
 		}
 		errs = append(errs, fmt.Errorf("Cloudflare %s: %w", host, err))
@@ -179,6 +188,26 @@ func (s *Server) dialCF(ctx context.Context, k poolKey) (upstream, error) {
 		return nil, errNoRoute
 	}
 	return nil, errors.Join(errs...)
+}
+
+func (s *Server) coolDownCF(base, retryAfter string) {
+	now := time.Now()
+	until := now.Add(cfRetryMin)
+	if seconds, err := strconv.ParseInt(retryAfter, 10, 64); err == nil && seconds >= 0 {
+		until = now.Add(time.Duration(min(seconds, int64(cfRetryMax/time.Second))) * time.Second)
+	} else if t, err := http.ParseTime(retryAfter); err == nil {
+		until = t
+	}
+	until = now.Add(max(cfRetryMin, min(cfRetryMax, until.Sub(now))))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failed == nil {
+		s.failed = make(map[string]time.Time)
+	}
+	key := "cf@" + base
+	if until.After(s.failed[key]) {
+		s.failed[key] = until
+	}
 }
 
 // dialHost открывает WebSocket к домену по первым его адресам из DNS. Быстрые входы в Cloudflare
@@ -197,6 +226,10 @@ func (s *Server) dialHost(ctx context.Context, host, path string) (*wsConn, erro
 		cancel()
 		if err == nil {
 			return ws, nil
+		}
+		var status *statusError
+		if ctx.Err() != nil || errors.As(err, &status) && (status.code == http.StatusTooManyRequests || status.cfCode() == 1015) {
+			return nil, err
 		}
 	}
 	return nil, err

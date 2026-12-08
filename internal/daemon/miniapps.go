@@ -52,11 +52,14 @@ func (d *Daemon) checkWorkerVersion(ctx context.Context, worker string) {
 	ver, err := tgproxy.WorkerVersion(ctx, d.http, worker)
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.cfg.Telegram.Worker != worker {
+	if ctx.Err() != nil || d.cfg.Telegram.Worker != worker {
 		return // пока проверяли, воркер сменили
 	}
 	if err != nil {
 		d.workerVer = 0
+		if d.tg != nil {
+			d.tg.SetWorkerVersion(0)
+		}
 		if ctx.Err() == nil {
 			d.log.Warn("воркер не ответил", "worker", worker, "err", err)
 			// Сразу после загрузки Windows сети ещё нет — спросим снова через минуту, несколько раз.
@@ -72,13 +75,16 @@ func (d *Daemon) checkWorkerVersion(ctx context.Context, worker string) {
 		return
 	}
 	d.workerVer, d.workerRetries = ver, 0
+	if d.tg != nil {
+		d.tg.SetWorkerVersion(ver)
+	}
 	go d.maybeUpdateWorker(ver) // с сохранённым токеном старый код FI обновляет сам
 	go d.checkWorkerPump(ctx, worker, ver)
 	switch {
 	case ver < tgproxy.WorkerVersionWeb:
 		d.log.Warn("код воркера устарел — мини-приложения через него не откроются", "worker", worker, "version", ver)
 	case ver < tgproxy.WorkerVersionCurrent:
-		d.log.Warn("код воркера стоит обновить: новый тратит меньше процессорного времени Cloudflare, и загрузки обрываются реже",
+		d.log.Warn("код воркера стоит обновить: новая версия проверяет готовность TCP до открытия туннеля",
 			"worker", worker, "version", ver, "latest", tgproxy.WorkerVersionCurrent)
 	}
 	if len(d.cfg.ViaWorker) > 0 || d.cfg.YouTubeViaWorker {
@@ -116,9 +122,6 @@ func (d *Daemon) startMiniAppsLocked(ctx context.Context, srv *tgproxy.Server) c
 	}
 	web := &tgproxy.WebProxy{Addr: miniAppsAddr(d.cfg.Telegram.Port), Server: srv, ViaWorker: d.viaWorkerList, Fallback: d.fallbackList}
 	d.web = web
-	if worker := d.cfg.Telegram.Worker; worker != "" {
-		go d.checkWorkerVersion(ctx, worker)
-	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

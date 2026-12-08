@@ -48,8 +48,9 @@ func releaseServer(t *testing.T, archive []byte, digest string) *httptest.Server
 		})
 	})
 	mux.HandleFunc("/zip", func(w http.ResponseWriter, r *http.Request) { w.Write(archive) })
+	oldURL := LatestURL
 	LatestURL = srv.URL + "/latest"
-	t.Cleanup(func() { LatestURL = "" })
+	t.Cleanup(func() { LatestURL = oldURL })
 	return srv
 }
 
@@ -94,6 +95,32 @@ func TestExtractRejectsEscape(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "..", "escape.txt")); err == nil {
 		t.Fatal("файл вышел за пределы папки")
+	}
+}
+
+func TestLatestKeepsCompatibleReleaseAfterEngineChange(t *testing.T) {
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	mux.HandleFunc("/latest", func(w http.ResponseWriter, _ *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"tag_name": "2.0.0"})
+	})
+	mux.HandleFunc("/legacy", func(w http.ResponseWriter, _ *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"tag_name": "1.10.4",
+			"assets": []map[string]string{{
+				"name": "release.zip", "digest": "sha256:" + hex.EncodeToString(make([]byte, 32)),
+				"browser_download_url": srv.URL + "/zip",
+			}},
+		})
+	})
+	oldLatest, oldLegacy := LatestURL, lastWinwsURL
+	defer func() { LatestURL, lastWinwsURL = oldLatest, oldLegacy }()
+	LatestURL, lastWinwsURL = srv.URL+"/latest", srv.URL+"/legacy"
+
+	rel, err := Latest(t.Context(), srv.Client())
+	if err != nil || rel.Version != "1.10.4" || rel.UpstreamVersion != "2.0.0" || rel.URL != srv.URL+"/zip" {
+		t.Fatalf("Latest = %+v, %v", rel, err)
 	}
 }
 

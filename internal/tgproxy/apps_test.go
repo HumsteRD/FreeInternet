@@ -108,6 +108,34 @@ func TestAppProxyLocalDirect(t *testing.T) {
 	}
 }
 
+func TestAppProxyCompatibleWorkerSkipsDestinationDNS(t *testing.T) {
+	var lookups int
+	server := &Server{
+		Worker: "worker.example.org",
+		LookupIPs: func(context.Context, string) []string {
+			lookups++
+			return nil
+		},
+	}
+	proxy := &AppProxy{Server: server, dial: func(context.Context, string, int) (net.Conn, error) {
+		return echoUpstream("worker:"), nil
+	}}
+	for _, version := range []int{workerVersionReady, workerVersionReady - 1} {
+		server.SetWorkerVersion(version)
+		conn, route, err := proxy.open(t.Context(), "origin.example.org", 443)
+		if err != nil || route != appWorker {
+			t.Fatalf("Worker %d: route %v, error %v", version, route, err)
+		}
+		conn.Close()
+		if version == workerVersionReady && lookups != 0 {
+			t.Fatal("looked up the origin locally before connecting to Worker")
+		}
+	}
+	if lookups != 1 {
+		t.Fatalf("legacy Worker did %d DNS lookups, want 1", lookups)
+	}
+}
+
 func TestAppProxyClosesTunnelOnStop(t *testing.T) {
 	l, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

@@ -379,27 +379,28 @@ func (t *tray) notifyChanges(prev, cur *status) {
 	if prev == nil || cur == nil {
 		return
 	}
-	if prev.Base.Version != "" && cur.Base.Version != "" && prev.Base.Version != cur.Base.Version {
+	detailed := loadTraySettings().AllNotices
+	if detailed && prev.Base.Version != "" && cur.Base.Version != "" && prev.Base.Version != cur.Base.Version {
 		t.notify("Набор стратегий обновлён", "Версия "+cur.Base.Version+". Выбранная стратегия сохранена, если она осталась в наборе.")
 	}
-	if cur.QUICOff && !prev.QUICOff {
+	if detailed && cur.QUICOff && !prev.QUICOff {
 		t.notify("QUIC в браузерах выключен", "YouTube пойдёт по TCP, который обход держит надёжнее. Перезапустите браузер.")
 	}
-	if cur.AntiCheat != "" && prev.AntiCheat == "" {
+	if detailed && cur.AntiCheat != "" && prev.AntiCheat == "" {
 		t.notify("Игра с античитом "+cur.AntiCheat, "Обход работает, но FI не будет перезапускать его до выхода из игры.")
 	}
 	if cur.AntiCheat != "" && prev.AntiCheat != "" && prev.Running && !cur.Running && cur.Enabled {
 		t.notify("Обход выключен до конца игры", "Античит заклинил драйвер обхода, и интернет вставал. Без обхода он работает, а после игры FI включит обход сам.")
 	}
-	if prev.Paused != "" && cur.Paused == "" && cur.Enabled {
+	if detailed && prev.Paused != "" && cur.Paused == "" && cur.Enabled {
 		t.notify("Обход снова включён", "Пауза закончилась.")
 	}
-	t.notifyCloudflare(prev, cur)
-	if cur.App.UpdateAvailable && !cur.App.Configured && cur.App.Latest != prev.App.Latest {
+	t.notifyCloudflare(prev, cur, detailed)
+	if detailed && cur.App.UpdateAvailable && !cur.App.Configured && cur.App.Latest != prev.App.Latest {
 		t.notify("Вышла FI "+cur.App.Latest, "Откройте FI → Настройки, чтобы скачать новую версию.")
 	}
 	if prev.selecting() && !cur.selecting() {
-		if cur.Error == "" && cur.Strategy != "" {
+		if detailed && cur.Error == "" && cur.Strategy != "" {
 			t.notify("Стратегия подобрана", "Обход работает на "+strategyLabel(cur.Strategy)+".")
 		}
 		return
@@ -409,26 +410,36 @@ func (t *tray) notifyChanges(prev, cur *status) {
 	if cur.CheckedAt == prev.CheckedAt || !cur.Enabled || cur.selecting() || cur.VPN != "" {
 		return
 	}
+	var down, recovered []string
 	for _, a := range t.alerts.update(cur.Services) {
 		if a.broken {
-			body := "Откройте FI, чтобы подобрать стратегию заново."
-			if cur.AutoFix {
-				body = "FI попробует подобрать стратегию заново."
-			}
-			t.notify("Не работает: "+a.title, body)
+			down = append(down, a.title)
 		} else {
-			t.notify("Снова работает: "+a.title, "")
+			recovered = append(recovered, a.title)
 		}
+	}
+	if len(down) != 0 {
+		body := strings.Join(down, ", ") + ". Откройте FI, чтобы проверить связь."
+		if cur.AutoFix {
+			body = strings.Join(down, ", ") + ". FI проверит текущую стратегию."
+		}
+		t.notify("Проблемы с подключением", body)
+	}
+	if detailed && len(down) == 0 && len(recovered) != 0 {
+		t.notify("Связь восстановлена", strings.Join(recovered, ", "))
 	}
 }
 
 // notifyCloudflare сообщает о расходе бесплатного тарифа воркера: лимит на исходе, лимит
 // исчерпан, Cloudflare обрывает загрузки, воркер обновился сам.
-func (t *tray) notifyCloudflare(prev, cur *status) {
+func (t *tray) notifyCloudflare(prev, cur *status, detailed bool) {
 	if cur.Telegram.Worker == "" {
 		return
 	}
 	for _, n := range cloudflareNotices(prev, cur) {
+		if !detailed && n[0] != workerLimitTitle {
+			continue
+		}
 		if n[0] == cutsTitle {
 			// Счёт обрывов идёт за десять минут и при вялых обрывах колеблется у порога: без
 			// паузы уведомление всплывало бы снова и снова.
@@ -443,9 +454,10 @@ func (t *tray) notifyCloudflare(prev, cur *status) {
 
 const (
 	// cutsToNotify — после стольких обрывов за десять минут это уже не случайность.
-	cutsToNotify    = 5
-	cutsTitle       = "Cloudflare обрывает загрузки"
-	cutsNotifyEvery = time.Hour
+	cutsToNotify     = 5
+	cutsTitle        = "Cloudflare обрывает загрузки"
+	workerLimitTitle = "Суточный лимит Cloudflare исчерпан"
+	cutsNotifyEvery  = time.Hour
 )
 
 // cloudflareNotices — уведомления о воркере при переходе от prev к cur: заголовок и текст.
@@ -455,7 +467,7 @@ func cloudflareNotices(prev, cur *status) [][2]string {
 	clock := func(at time.Time) string { return at.Local().Format("15:04") }
 	switch {
 	case p.LimitedUntil.IsZero() && !c.LimitedUntil.IsZero():
-		out = append(out, [2]string{"Суточный лимит Cloudflare исчерпан",
+		out = append(out, [2]string{workerLimitTitle,
 			"Воркер снова заработает в " + clock(c.LimitedUntil) + ". Telegram идёт запасным путём; сайты через воркер и закрытые ролики YouTube до тех пор не откроются."})
 	case c.Limit > 0 && c.LimitedUntil.IsZero() && p.Requests*5 < p.Limit*4 && c.Requests*5 >= c.Limit*4:
 		out = append(out, [2]string{"Израсходовано 80% лимита Cloudflare",

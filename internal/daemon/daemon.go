@@ -83,6 +83,7 @@ type Status struct {
 	PausedUntil    time.Time       `json:"paused_until,omitzero"` // обход на паузе: когда включится сам
 	Presets        []PresetStatus  `json:"presets"`
 	GameMode       string          `json:"game_mode"`
+	ActiveMatch    string          `json:"active_match,omitempty"`
 	Games          []string        `json:"games"`
 	GameList       []strategy.Game `json:"game_profiles"`
 	AutoFix        bool            `json:"auto_fix"`
@@ -158,8 +159,9 @@ type Daemon struct {
 	cfHasToken    bool
 	cfTokenErr    string
 	cfUpdateTried time.Time
-	pumpChecked   string    // для какого прокси, воркера и версии пересылка уже проверена
-	antiCheat     string    // запущенный античит: пока он есть, обход не перезапускается
+	pumpChecked   string // для какого прокси, воркера и версии пересылка уже проверена
+	antiCheat     string // запущенный античит: пока он есть, обход не перезапускается
+	matchGame     string
 	game          gameWatch // проверки интернета, пока идёт игра с античитом
 	lastResults   []probe.Result
 	dnsBroken     bool  // системный DNS не отвечает: браузер может не открывать сайты
@@ -265,6 +267,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 			return nil
 		case <-timer.C:
 			d.retryPrograms()
+			if d.matchQuiet() {
+				d.saveUsage()
+				timer.Reset(10 * time.Second)
+				continue
+			}
 			soon := d.periodicCheck(ctx)
 			d.maybeAutoUpdate(ctx)
 			d.maybeAppUpdate(ctx)
@@ -302,6 +309,7 @@ func (d *Daemon) Status() Status {
 		PausedUntil:       d.cfg.PausedUntil,
 		Presets:           d.presetStatusLocked(),
 		GameMode:          d.cfg.GameMode,
+		ActiveMatch:       d.matchGame,
 		Games:             slices.Clone(d.cfg.Games),
 		GameList:          strategy.Games,
 		AutoFix:           d.cfg.AutoFix,
@@ -375,7 +383,7 @@ func (d *Daemon) SetEnabled(on bool) error {
 
 // SetGameMode меняет игровой режим и перезапускает движок с новыми портами.
 func (d *Daemon) SetGameMode(mode string) error {
-	if !slices.Contains([]string{"off", "games", "tcp", "udp", "all"}, mode) {
+	if !slices.Contains([]string{"off", "match", "games", "tcp", "udp", "all"}, mode) {
 		return fmt.Errorf("неизвестный игровой режим %q", mode)
 	}
 	if err := restartAllowed(); err != nil {
@@ -386,9 +394,15 @@ func (d *Daemon) SetGameMode(mode string) error {
 		d.mu.Unlock()
 		return ErrBusy
 	}
+	previous := d.cfg.GameMode
+	oldTCP, oldUDP := strategy.GamePortsFor(previous, d.cfg.Games)
+	newTCP, newUDP := strategy.GamePortsFor(mode, d.cfg.Games)
+	restart := d.proc != nil && (oldTCP != newTCP || oldUDP != newUDP)
 	d.cfg.GameMode = mode
 	err := d.saveLocked()
-	restart := d.proc != nil
+	if err != nil {
+		d.cfg.GameMode = previous
+	}
 	d.mu.Unlock()
 	if err != nil || !restart {
 		return err
@@ -552,7 +566,8 @@ func (d *Daemon) watchVPN(ctx context.Context) {
 		} else if ac != "" {
 			d.guardGame(ctx, ac)
 		}
-		d.resumeIfDue(lastAC != "")
+		quiet := d.refreshMatch(lastAC)
+		d.resumeIfDue(lastAC != "" || quiet)
 		vpn, physical := netRoute()
 		changed := vpn != last
 		if changed {
@@ -567,7 +582,7 @@ func (d *Daemon) watchVPN(ctx context.Context) {
 
 		want := ifaceFor(vpn, physical)
 		d.mu.Lock()
-		restart := d.proc != nil && d.engineIf != want && lastAC == "" // во время игры — после неё
+		restart := d.proc != nil && d.engineIf != want && lastAC == "" && !quiet
 		d.mu.Unlock()
 		if restart {
 			if want != 0 {
@@ -590,7 +605,7 @@ func (d *Daemon) watchVPN(ctx context.Context) {
 // а не через несколько минут, и со всем лечением драйвера.
 func (d *Daemon) afterGame() {
 	d.mu.Lock()
-	down := d.cfg.Enabled && d.proc == nil && d.task == nil && d.baseErr == nil && d.cfg.Strategy != ""
+	down := d.cfg.Enabled && d.proc == nil && d.task == nil && d.baseErr == nil && d.cfg.Strategy != "" && d.matchGame == ""
 	d.mu.Unlock()
 	if !down {
 		return
@@ -616,7 +631,7 @@ func (d *Daemon) networkChanged(vpn string) {
 	if web != nil {
 		web.NetworkChanged()
 	}
-	if vpn == "" {
+	if vpn == "" && !d.matchQuiet() {
 		d.recheckSoon() // без VPN проверки снова честные — не ждём следующей плановой
 	}
 }
@@ -761,7 +776,7 @@ func (d *Daemon) watch(proc *engine.Process) {
 	}
 	time.Sleep(restartDelay)
 	d.mu.Lock()
-	retry = d.cfg.Enabled && d.proc == nil && d.task == nil && d.antiCheat == "" // в игре — после неё (afterGame)
+	retry = d.cfg.Enabled && d.proc == nil && d.task == nil && d.antiCheat == "" && d.matchGame == ""
 	d.mu.Unlock()
 	if retry {
 		d.startEngine()
@@ -969,7 +984,7 @@ func (d *Daemon) lookupNode(ctx context.Context, n *cachedNode, what string, fin
 		return host
 	}
 
-	found, err := find(ctx, d.http)
+	found, err := find(ctx, probe.DirectClient)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	n.at = time.Now()
@@ -1011,7 +1026,7 @@ func (d *Daemon) periodicCheck(ctx context.Context) (soon bool) {
 		return false
 	}
 	down := d.cfg.Enabled && d.proc == nil && d.task == nil && d.baseErr == nil
-	inGame := d.antiCheat != ""
+	inGame := d.antiCheat != "" || d.matchGame != ""
 	d.mu.Unlock()
 	// Во время игры с античитом обход не поднимаем: запуск застрял бы в драйвере, а если его
 	// выключил guardGame — снова заклинил бы интернет. После игры его поднимет afterGame.

@@ -10,7 +10,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -102,7 +101,7 @@ func run(ctx context.Context, o options) error {
 	}
 
 	targets := probe.DefaultTargets()
-	if host, err := probe.FindYouTubeNode(ctx, http.DefaultClient); err != nil {
+	if host, err := probe.FindYouTubeNode(ctx, probe.DirectClient); err != nil {
 		fmt.Println("⚠ видеосервер YouTube вашей сети не определён, проверяю общий:", err)
 	} else {
 		fmt.Println("Видеосервер YouTube вашей сети:", host)

@@ -216,6 +216,84 @@
   --glow: radial-gradient(closest-side, rgba(47, 140, 240, 0.22), rgba(60, 220, 200, 0.08) 60%, transparent);
 }
 
+:root[data-theme="ember"] {
+  color-scheme: dark;
+  --bg: #1B1010;
+  --sunken: #120B0B;
+  --panel: #271818;
+  --raised: #342120;
+  --hover: #422B29;
+  --line: #432D2B;
+  --line-strong: #63413D;
+  --text: #FFF1E9;
+  --text-2: #D1B5A7;
+  --text-3: #A98A7E;
+  --violet: #F18B68;
+  --violet-hover: #F7A185;
+  --violet-pressed: #D97757;
+  --violet-text: #FFAB92;
+  --violet-tint: rgba(241, 139, 104, 0.13);
+  --violet-line: rgba(241, 139, 104, 0.45);
+  --neutral-tint: rgba(241, 139, 104, 0.07);
+  --seg-sel: #4F302A;
+  --knob-off: #A98A7E;
+  --glow: radial-gradient(closest-side, rgba(241, 139, 104, 0.22), transparent);
+  --on-accent: #24100A;
+}
+
+:root[data-theme="arctic"] {
+  color-scheme: dark;
+  --bg: #131C25;
+  --sunken: #0D141C;
+  --panel: #1B2935;
+  --raised: #233544;
+  --hover: #2C4355;
+  --line: #2C4050;
+  --line-strong: #415B70;
+  --text: #ECF7FF;
+  --text-2: #B5C9D9;
+  --text-3: #8DA6BA;
+  --violet: #95CCE8;
+  --violet-hover: #ACD9EF;
+  --violet-pressed: #78B7D9;
+  --violet-text: #BBE8FA;
+  --violet-tint: rgba(149, 204, 232, 0.13);
+  --violet-line: rgba(149, 204, 232, 0.45);
+  --neutral-tint: rgba(149, 204, 232, 0.07);
+  --seg-sel: #324C60;
+  --knob-off: #8DA6BA;
+  --glow: radial-gradient(closest-side, rgba(149, 204, 232, 0.22), transparent);
+  --on-accent: #102535;
+}
+
+:root[data-theme="sand"] {
+  color-scheme: light;
+  --bg: #F4EDE1;
+  --sunken: #E9DFCE;
+  --panel: #FFF9EF;
+  --raised: #F8F0E3;
+  --hover: #EFE3D0;
+  --line: #DFD1BD;
+  --line-strong: #C9B89D;
+  --text: #332721;
+  --text-2: #5F4F40;
+  --text-3: #716152;
+  --violet: #8E4B30;
+  --violet-hover: #783D25;
+  --violet-pressed: #64321D;
+  --violet-text: #783D25;
+  --violet-tint: rgba(142, 75, 48, 0.13);
+  --violet-line: rgba(142, 75, 48, 0.45);
+  --neutral-tint: rgba(142, 75, 48, 0.07);
+  --seg-sel: #EBD6C4;
+  --knob-off: #716152;
+  --glow: radial-gradient(closest-side, rgba(142, 75, 48, 0.22), transparent);
+  --on-accent: #FFFFFF;
+  --ok: #246140;
+  --warn: #7A4909;
+  --fail: #A12F33;
+}
+
 /* Шрифт и углы из «Оформления» — поверх темы. */
 :root[data-font="onest"] { --ui: 'Onest', 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif; }
 :root[data-font="segoe"] { --ui: 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif; }
